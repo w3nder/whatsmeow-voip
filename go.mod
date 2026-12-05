@@ -2,7 +2,12 @@ module github.com/w3nder/whatsmeow-voip
 
 go 1.26.0
 
-require go.mau.fi/whatsmeow v0.0.0-20261102152715-54038813c47f
+require (
+	github.com/fxamacker/cbor/v2 v2.10.0
+	github.com/klauspost/compress v1.20.5
+	go.mau.fi/whatsmeow v0.0.0-20261102152715-54038813c47f
+	golang.org/x/crypto v0.60.0
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -14,9 +19,9 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect
 	github.com/vektah/gqlparser/v2 v2.5.27 // indirect
+	github.com/x448/float16 v0.8.4 // indirect
 	go.mau.fi/libsignal v0.2.2 // indirect
 	go.mau.fi/util v0.11.0 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
