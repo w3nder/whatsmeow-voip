@@ -1,0 +1,4 @@
+_ref/
+*.test
+*.out
+.DS_Store
