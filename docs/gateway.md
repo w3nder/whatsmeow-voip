@@ -22,13 +22,6 @@ Arquivos afetados:
 go get github.com/w3nder/whatsmeow-voip@latest
 ```
 
-Enquanto o repositório for privado, o Go precisa saber que ele não passa pelo proxy público:
-
-```sh
-go env -w GOPRIVATE=github.com/w3nder/*
-```
-
-No build Docker, o mesmo vale: defina `GOPRIVATE` e entregue um token do GitHub ao `git` por um build secret, ou espere o repositório ficar público.
 
 Depois de aplicar todas as mudanças abaixo, rode `go mod tidy`. Como nenhum arquivo importa mais o `meowcaller`, ele sai do `go.mod`, junto com `pion/opus` e as outras dependências que vinham com ele.
 

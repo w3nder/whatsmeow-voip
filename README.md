@@ -1,5 +1,8 @@
 # whatsmeow-voip
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/w3nder/whatsmeow-voip.svg)](https://pkg.go.dev/github.com/w3nder/whatsmeow-voip)
+[![CI](https://github.com/w3nder/whatsmeow-voip/actions/workflows/ci.yml/badge.svg)](https://github.com/w3nder/whatsmeow-voip/actions/workflows/ci.yml)
+
 Chamadas de voz e vídeo do WhatsApp em Go, rodando sobre o [whatsmeow](https://github.com/tulir/whatsmeow).
 
 É um porte completo da pilha de VoIP do [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust): sinalização, SRTP, relay, codec MLow, Opus, H.264, chamadas em grupo e links de chamada. O comportamento é conferido byte a byte contra o Rust por testes de vetores conhecidos.
@@ -31,8 +34,6 @@ O codec MLow é Go puro. A libopus é usada nas chamadas Opus e no modo de escap
 ```sh
 go get github.com/w3nder/whatsmeow-voip
 ```
-
-Enquanto o repositório for privado, configure antes `go env -w GOPRIVATE=github.com/w3nder/*`.
 
 ## Uso rápido
 
