@@ -27,6 +27,10 @@ func typedControlTag(node *waBinary.Node) string {
 }
 
 func (c *Client) HandleCallStanza(ctx context.Context, nr *waBinary.Node) (cancelled bool) {
+	if peerMuteChild(nr) != nil {
+		c.observePeerMute(ctx, nr)
+		return false
+	}
 	typedControlType := typedControlTag(nr)
 	var typedControlAck *waBinary.Node
 	if typedControlType != "" {
@@ -746,40 +750,44 @@ func ValidateGroupEpochKey(rawEpoch []byte) error {
 }
 
 func (c *Client) directScreenSharePeer(ctx context.Context, call *signaling.IncomingCall, creator types.JID, state signaling.ScreenShareState, transition uint64, hasTransition bool) (uint64, types.JID, bool) {
-	id := callID(call)
+	generation, session, peer, ok := c.directControlPeer(ctx, callID(call), call.From, call.Participant, creator, transition, hasTransition)
+	if !ok || (state == signaling.ScreenShareStarted && !session.IsVideo) {
+		return 0, types.JID{}, false
+	}
+	return generation, peer, true
+}
+
+func (c *Client) directControlPeer(ctx context.Context, id string, from types.JID, participant *types.JID, creator types.JID, transition uint64, hasTransition bool) (uint64, signaling.CallSession, types.JID, bool) {
 	registry := c.CallRegistry()
 	generation := transition
 	if !hasTransition {
 		current, ok := registry.GenerationOf(id)
 		if !ok {
-			return 0, types.JID{}, false
+			return 0, signaling.CallSession{}, types.JID{}, false
 		}
 		generation = current
 	}
 	if registry.IsGroupCallIfCurrent(id, generation) ||
 		registry.GroupStateIfCurrent(id, generation) != nil ||
-		IsCallServiceSender(call.From, id) ||
-		call.Participant != nil {
-		return 0, types.JID{}, false
+		IsCallServiceSender(from, id) ||
+		participant != nil {
+		return 0, signaling.CallSession{}, types.JID{}, false
 	}
 	session, ok := registry.SnapshotIfCurrent(id, generation)
 	if !ok {
-		return 0, types.JID{}, false
+		return 0, signaling.CallSession{}, types.JID{}, false
 	}
 	if phase := session.Phase(); phase != signaling.CallPhaseConnecting && phase != signaling.CallPhaseActive {
-		return 0, types.JID{}, false
-	}
-	if state == signaling.ScreenShareStarted && !session.IsVideo {
-		return 0, types.JID{}, false
+		return 0, signaling.CallSession{}, types.JID{}, false
 	}
 	if _, ok := CanonicalCallIdentity(ctx, c.host, creator, session.CallCreator); !ok {
-		return 0, types.JID{}, false
+		return 0, signaling.CallSession{}, types.JID{}, false
 	}
-	peer, ok := CanonicalCallIdentity(ctx, c.host, call.From, session.PeerJID)
+	peer, ok := CanonicalCallIdentity(ctx, c.host, from, session.PeerJID)
 	if !ok {
-		return 0, types.JID{}, false
+		return 0, signaling.CallSession{}, types.JID{}, false
 	}
-	return generation, peer, true
+	return generation, session, peer, true
 }
 
 func (c *Client) learnOfferIdentity(ctx context.Context, call *signaling.IncomingCall) {

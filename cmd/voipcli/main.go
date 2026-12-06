@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +18,13 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+
+	"github.com/mdp/qrterminal/v3"
+	"modernc.org/sqlite"
 
 	voip "github.com/w3nder/whatsmeow-voip"
 	"github.com/w3nder/whatsmeow-voip/engine"
@@ -359,20 +364,26 @@ func startCallMedia(video bool) (callMedia, error) {
 	return cm, nil
 }
 
-func pumpCallMedia(ctx context.Context, files mediaFiles, callID string, cm callMedia) {
-	in, err := openInput(files.input)
+func pumpPCMInput(ctx context.Context, path string, audio *voip.PCMAudio) {
+	in, err := openInput(path)
 	if err != nil {
 		slog.Warn("cannot open PCM input", "error", err)
-	} else {
-		go func() {
-			defer in.Close()
-			ticker := time.NewTicker(60 * time.Millisecond)
-			defer ticker.Stop()
-			paced := &pacedReader{r: in, tick: ticker.C, ctx: ctx}
-			if err := voip.StreamPCM16(ctx, paced, cm.audio); err != nil && !errors.Is(err, context.Canceled) {
-				slog.Warn("PCM input stopped", "error", err)
-			}
-		}()
+		return
+	}
+	go func() {
+		defer in.Close()
+		ticker := time.NewTicker(60 * time.Millisecond)
+		defer ticker.Stop()
+		paced := &pacedReader{r: in, tick: ticker.C, ctx: ctx}
+		if err := voip.StreamPCM16(ctx, paced, audio); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("PCM input stopped", "error", err)
+		}
+	}()
+}
+
+func pumpCallMedia(ctx context.Context, files mediaFiles, callID string, cm callMedia) {
+	if files.input != "" {
+		pumpPCMInput(ctx, files.input, cm.audio)
 	}
 	out, err := openOutput(files.output, callID)
 	if err != nil {
@@ -655,8 +666,17 @@ func (b *bot) handleEvent(evt any) {
 	}
 }
 
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func stdinUIEnabled(files mediaFiles, terminal bool) bool {
+	return terminal && files.input != "-"
+}
+
 func (b *bot) runStdinUI() {
-	if info, err := os.Stdin.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+	if !stdinUIEnabled(b.files, stdinIsTerminal()) {
 		return
 	}
 	slog.Info("during a call: v + Enter toggles video, q + Enter hangs up")
@@ -729,10 +749,11 @@ func runBot(ctx context.Context, command cliCommand) error {
 		return err
 	}
 	slog.Info("selected audio", "codec", audio.name(), "signaling_rate", audio.format().SignalingRate)
-	device, err := openDevice(ctx)
+	container, device, err := openDevice(ctx, sessionDBPath)
 	if err != nil {
 		return err
 	}
+	defer container.Close()
 	wa := whatsmeow.NewClient(device, waLog.Noop)
 	client, err := voip.New(wa, voip.Options{})
 	if err != nil {
@@ -741,18 +762,15 @@ func runBot(ctx context.Context, command cliCommand) error {
 	b := &bot{wa: wa, client: client, audio: audio, accept: command.accept, video: command.video, files: mediaFilesFromEnv(), state: newCallState(), ctx: ctx}
 	wa.AddEventHandler(b.handleEvent)
 	if wa.Store.ID == nil {
-		qr, _ := wa.GetQRChannel(ctx)
-		if err := wa.Connect(); err != nil {
+		qr, err := wa.GetQRChannel(ctx)
+		if err != nil {
 			return err
 		}
-		go func() {
-			for item := range qr {
-				if item.Event == "code" {
-					slog.Info("scan this QR code with WhatsApp", "code", item.Code, "valid", item.Timeout.String())
-				}
-			}
-		}()
-	} else if err := wa.Connect(); err != nil {
+		go watchPairing(qr)
+	} else {
+		slog.Info("reusing the stored session", "jid", wa.Store.ID.String())
+	}
+	if err := wa.Connect(); err != nil {
 		return err
 	}
 	defer wa.Disconnect()
@@ -798,10 +816,58 @@ func (b *bot) placeOutgoingCall(peer types.JID) {
 	b.state.registerHandle(callID, handle)
 }
 
-var errNoDeviceStore = errors.New("no whatsmeow device store is linked into this build: sqlstore needs a database/sql driver outside the allowed dependencies; embed this command's bot in a program that supplies one")
+const (
+	sessionDBPath  = "whatsapp.db"
+	sqlstoreDriver = "sqlite3"
+)
 
-var openDevice = func(context.Context) (*store.Device, error) {
-	return nil, errNoDeviceStore
+func init() {
+	sql.Register(sqlstoreDriver, &sqlite.Driver{})
+}
+
+func sessionDSN(path string) string {
+	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+}
+
+func openDevice(ctx context.Context, path string) (*sqlstore.Container, *store.Device, error) {
+	container, err := sqlstore.New(ctx, sqlstoreDriver, sessionDSN(path), waLog.Noop)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sqlite: %w", err)
+	}
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		_ = container.Close()
+		return nil, nil, fmt.Errorf("sqlite: %w", err)
+	}
+	return container, device, nil
+}
+
+func printQR(w io.Writer, code string, timeout time.Duration) {
+	slog.Info("scan this QR with WhatsApp", "valid", timeout.String())
+	qrterminal.GenerateWithConfig(code, qrterminal.Config{
+		Level:          qrterminal.L,
+		Writer:         w,
+		HalfBlocks:     true,
+		BlackChar:      qrterminal.BLACK_BLACK,
+		WhiteBlackChar: qrterminal.WHITE_BLACK,
+		WhiteChar:      qrterminal.WHITE_WHITE,
+		BlackWhiteChar: qrterminal.BLACK_WHITE,
+		QuietZone:      1,
+	})
+	fmt.Fprintln(w, code)
+}
+
+func watchPairing(qr <-chan whatsmeow.QRChannelItem) {
+	for item := range qr {
+		switch item.Event {
+		case whatsmeow.QRChannelEventCode:
+			printQR(os.Stderr, item.Code, item.Timeout)
+		case whatsmeow.QRChannelEventError:
+			slog.Error("pairing failed", "error", item.Error)
+		default:
+			slog.Info("pairing", "event", item.Event)
+		}
+	}
 }
 
 func run(ctx context.Context, argv []string) error {

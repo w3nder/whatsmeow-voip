@@ -38,6 +38,7 @@ func buildEngine(spec engine.MediaSessionSpec, txIDs engine.TxIDSource) (*engine
 	if err != nil {
 		return nil, engine.NewMediaSetupError(engine.MediaSetupBackend, err.Error())
 	}
+	callEngine = withPlatformAudioCodec(callEngine)
 	if parts.Group == nil {
 		return callEngine, nil
 	}

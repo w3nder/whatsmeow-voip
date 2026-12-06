@@ -2,3 +2,6 @@ _ref/
 *.test
 *.out
 .DS_Store
+/voipcli
+/cmd/voipcli/voipcli
+*.db

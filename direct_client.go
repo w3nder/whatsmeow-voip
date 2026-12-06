@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"go.mau.fi/libsignal/keys/prekey"
 	"go.mau.fi/libsignal/protocol"
@@ -27,9 +25,6 @@ const tcTokenBucketSeconds = 604800
 
 var (
 	ErrDuplicateCallRequestID = errors.New("duplicate call request id")
-	ErrHookAfterConnect       = errors.New("voip: install the call hook before connecting whatsmeow")
-	ErrHookLayoutChanged      = errors.New("voip: upstream whatsmeow node handler layout changed")
-	ErrHookUnavailable        = errors.New("voip: upstream whatsmeow node handlers are unavailable")
 	ErrNilWhatsmeowClient     = errors.New("voip: whatsmeow client is nil")
 )
 
@@ -592,59 +587,10 @@ func NewWhatsmeowClient(wa *whatsmeow.Client, opts WhatsmeowOptions) (*Client, e
 	}
 	host := NewWhatsmeowHost(wa, opts.Registry)
 	host.SetABPropsFetch(!opts.DisableABPropsFetch)
-	internals := wa.DangerousInternals()
 	client := NewClient(host, ClientOptions{Now: opts.Now})
-	if err := InstallCallHook(wa, func(ctx context.Context, node *waBinary.Node) {
-		if !client.HandleCallStanza(ctx, node) {
-			internals.SendAck(ctx, node, 0)
-		}
-	}); err != nil {
+	if err := InstallCallHook(wa, client.HandleCallStanza); err != nil {
 		return nil, err
 	}
 	wa.AddEventHandler(host.handleConnectionEvent)
 	return client, nil
-}
-
-func InstallCallHook(wa *whatsmeow.Client, handle func(ctx context.Context, node *waBinary.Node)) error {
-	if wa == nil {
-		return ErrNilWhatsmeowClient
-	}
-	if wa.IsConnected() {
-		return ErrHookAfterConnect
-	}
-	clientValue := reflect.ValueOf(wa).Elem()
-	if clientValue.Kind() != reflect.Struct {
-		return ErrHookLayoutChanged
-	}
-	field := clientValue.FieldByName("nodeHandlers")
-	contextType := reflect.TypeOf((*context.Context)(nil)).Elem()
-	nodeType := reflect.TypeOf((*waBinary.Node)(nil))
-	if !field.IsValid() ||
-		!field.CanAddr() ||
-		field.Kind() != reflect.Map ||
-		field.Type().Key().Kind() != reflect.String ||
-		field.Type().Elem().Kind() != reflect.Func ||
-		field.Type().Elem().NumIn() != 2 ||
-		field.Type().Elem().In(0) != contextType ||
-		field.Type().Elem().In(1) != nodeType ||
-		field.Type().Elem().NumOut() != 0 {
-		return ErrHookLayoutChanged
-	}
-	handlers := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
-	if handlers.IsNil() {
-		return ErrHookUnavailable
-	}
-	callHandler := reflect.MakeFunc(field.Type().Elem(), func(args []reflect.Value) []reflect.Value {
-		ctx, _ := args[0].Interface().(context.Context)
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		node, _ := args[1].Interface().(*waBinary.Node)
-		if node != nil {
-			handle(ctx, node)
-		}
-		return nil
-	})
-	handlers.SetMapIndex(reflect.ValueOf("call"), callHandler)
-	return nil
 }

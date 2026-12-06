@@ -83,11 +83,11 @@ func TestNativeAndHostPathsShareTheSameRegistryAndTransitionLane(t *testing.T) {
 }
 
 func TestInstallCallHookRefusesANilClient(t *testing.T) {
-	if err := InstallCallHook(nil, func(context.Context, *waBinary.Node) {}); err != ErrNilWhatsmeowClient {
+	if err := InstallCallHook(nil, func(context.Context, *waBinary.Node) bool { return false }); err != ErrNilWhatsmeowClient {
 		t.Fatalf("err = %v", err)
 	}
 	wa, _ := newWhatsmeowTestHost()
-	if err := InstallCallHook(wa, func(context.Context, *waBinary.Node) {}); err != nil {
+	if err := InstallCallHook(wa, func(context.Context, *waBinary.Node) bool { return false }); err != nil {
 		t.Fatalf("install before connect: %v", err)
 	}
 }

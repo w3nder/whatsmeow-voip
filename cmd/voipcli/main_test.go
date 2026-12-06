@@ -6,7 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/types"
 
 	"github.com/w3nder/whatsmeow-voip/media"
 )
@@ -165,8 +170,53 @@ func TestLoopbackRoundTripsPCMThroughTheVoipStack(t *testing.T) {
 	}
 }
 
-func TestBotModeExplainsTheMissingStore(t *testing.T) {
-	if _, err := openDevice(context.Background()); err != errNoDeviceStore {
-		t.Fatalf("err = %v", err)
+func TestSessionStoreIsReusedAcrossRuns(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "whatsapp.db")
+	container, device, err := openDevice(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.ID != nil {
+		t.Fatalf("a fresh store must ask for pairing, got %v", device.ID)
+	}
+	jid := types.NewJID("15550001111", types.DefaultUserServer)
+	jid.Device = 7
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := container.Close(); err != nil {
+		t.Fatal(err)
+	}
+	container, device, err = openDevice(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	if device.ID == nil || *device.ID != jid {
+		t.Fatalf("stored session not reused: %v", device.ID)
+	}
+}
+
+func TestPrintQRRendersTheCodeAsText(t *testing.T) {
+	var out bytes.Buffer
+	printQR(&out, "2@pairing-ref,noise,identity,adv", time.Minute)
+	text := out.String()
+	if !strings.Contains(text, "2@pairing-ref,noise,identity,adv") {
+		t.Fatal("the raw pairing code must be printed")
+	}
+	if strings.Count(text, "\n") < 10 {
+		t.Fatalf("expected a rendered QR, got %q", text)
+	}
+}
+
+func TestStdinUIYieldsStdinToPCMInput(t *testing.T) {
+	if !stdinUIEnabled(mediaFiles{}, true) || !stdinUIEnabled(mediaFiles{input: "mic.pcm"}, true) {
+		t.Fatal("a terminal stdin drives the single-key UI")
+	}
+	if stdinUIEnabled(mediaFiles{input: "-"}, true) || stdinUIEnabled(mediaFiles{}, false) {
+		t.Fatal("stdin carrying PCM, or a non-terminal stdin, has no UI")
 	}
 }

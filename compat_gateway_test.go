@@ -393,19 +393,17 @@ type gatewayCall struct {
 	cancel   context.CancelFunc
 	endOnce  sync.Once
 
-	mu         sync.Mutex
-	cb         gatewayCallbacks
-	handle     *voip.CallHandle
-	videoPipe  *voip.VideoPipe
-	videoTS    uint32
-	videoSink  func([]byte)
-	pumped     map[*voip.VideoPipe]struct{}
-	upgrade    *engine.MediaVideoUpgradeToken
-	phase      Phase
-	ended      bool
-	endReason  string
-	lastMuted  bool
-	mutedKnown bool
+	mu        sync.Mutex
+	cb        gatewayCallbacks
+	handle    *voip.CallHandle
+	videoPipe *voip.VideoPipe
+	videoTS   uint32
+	videoSink func([]byte)
+	pumped    map[*voip.VideoPipe]struct{}
+	upgrade   *engine.MediaVideoUpgradeToken
+	phase     Phase
+	ended     bool
+	endReason string
 }
 
 func newGatewayCall(caller *gatewayCaller, video, group bool) *gatewayCall {
@@ -538,25 +536,16 @@ func (c *gatewayCall) onMediaEvent(handle *voip.CallHandle, event engine.MediaEv
 		if fn := c.callbacks().reaction; fn != nil {
 			fn(reactionFrom(evt))
 		}
+	case engine.PeerMuteChangedEvent:
+		if fn := c.callbacks().mute; fn != nil {
+			fn(evt.Muted)
+		}
 	case engine.ClosedEvent:
 		c.mu.Lock()
 		if c.endReason == "" {
 			c.endReason = evt.Reason.String()
 		}
 		c.mu.Unlock()
-	}
-	c.observeMute(handle)
-}
-
-func (c *gatewayCall) observeMute(handle *voip.CallHandle) {
-	muted := handle.IsMuted()
-	c.mu.Lock()
-	changed := !c.mutedKnown || c.lastMuted != muted
-	c.lastMuted, c.mutedKnown = muted, true
-	fn := c.cb.mute
-	c.mu.Unlock()
-	if changed && fn != nil {
-		fn(muted)
 	}
 }
 

@@ -78,6 +78,11 @@ type ScreenShareChangedEvent struct {
 	ScreenShare signaling.ScreenShare
 }
 
+type PeerMuteChangedEvent struct {
+	Participant types.JID
+	Muted       bool
+}
+
 type ReactionEvent struct {
 	Participant types.JID
 	Device      types.JID
@@ -147,6 +152,7 @@ func (GroupControlRejectedEvent) isCallEvent()       {}
 func (GroupRekeyFailedEvent) isCallEvent()           {}
 func (HandRaisedEvent) isCallEvent()                 {}
 func (ScreenShareChangedEvent) isCallEvent()         {}
+func (PeerMuteChangedEvent) isCallEvent()            {}
 func (ReactionEvent) isCallEvent()                   {}
 func (RTCPReceivedEvent) isCallEvent()               {}
 func (OutboundMediaDroppedEvent) isCallEvent()       {}
@@ -204,6 +210,10 @@ func (e HandRaisedEvent) HeapBytes() int {
 }
 
 func (e ScreenShareChangedEvent) HeapBytes() int {
+	return jidHeapBytes(e.Participant)
+}
+
+func (e PeerMuteChangedEvent) HeapBytes() int {
 	return jidHeapBytes(e.Participant)
 }
 
