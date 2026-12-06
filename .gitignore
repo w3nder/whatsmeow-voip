@@ -8,6 +8,5 @@ _ref/
 *.pcm
 *.db-shm
 *.db-wal
-/examples/audio/audio
-/examples/video/video
+/examples/bin/
 *.h264
