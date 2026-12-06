@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,7 +30,6 @@ import (
 
 	voip "github.com/w3nder/whatsmeow-voip"
 	"github.com/w3nder/whatsmeow-voip/engine"
-	"github.com/w3nder/whatsmeow-voip/h264"
 	"github.com/w3nder/whatsmeow-voip/media"
 	"github.com/w3nder/whatsmeow-voip/mlow"
 	"github.com/w3nder/whatsmeow-voip/signaling"
@@ -37,7 +38,7 @@ import (
 const (
 	frameSamples = voip.WAFrameSamples
 	loopbackSSRC = 0x5741_0001
-	usageText    = "usage: voipcli <loopback | listen [accept] | call <jid>> [--video]"
+	usageText    = "usage: voip <loopback | listen [accept] | call <jid>> [--video]"
 )
 
 type cliKind uint8
@@ -104,38 +105,194 @@ type audioMode uint8
 
 const (
 	audioMLOW audioMode = iota
+	audioOpusMLOW
 	audioOpusNative
+	audioOpusRFC7587
 )
 
 func audioModeFromEnv(lookup func(string) (string, bool)) (audioMode, error) {
 	codec, ok := lookup("WA_AUDIO_CODEC")
-	if !ok || strings.EqualFold(codec, "mlow") {
+	if !ok {
 		return audioMLOW, nil
 	}
-	if strings.EqualFold(codec, "opus") {
-		profile, _ := lookup("WA_AUDIO_PROFILE")
-		switch strings.ToLower(profile) {
-		case "", "native", "standard", "pt120":
-			return audioOpusNative, nil
-		default:
-			return 0, fmt.Errorf("unknown WA_AUDIO_PROFILE=%q; this build supports only native", profile)
+	switch codec = asciiLower(codec); codec {
+	case "mlow":
+		return audioMLOW, nil
+	case "opus":
+		return opusModeFromEnv(lookup)
+	case "opus-pt111":
+		return audioOpusRFC7587, nil
+	default:
+		return 0, fmt.Errorf("WA_AUDIO_CODEC=%q is unavailable in this build; compile the matching voip-mlow/voip-opus feature", codec)
+	}
+}
+
+func opusModeFromEnv(lookup func(string) (string, bool)) (audioMode, error) {
+	profile, ok := lookup("WA_AUDIO_PROFILE")
+	if !ok {
+		return audioOpusNative, nil
+	}
+	switch profile = asciiLower(profile); profile {
+	case "native", "standard", "pt120":
+		return audioOpusNative, nil
+	case "rfc7587", "pt111":
+		return audioOpusRFC7587, nil
+	case "mlow", "mlow-escape":
+		return audioOpusMLOW, nil
+	default:
+		return 0, fmt.Errorf("unknown WA_AUDIO_PROFILE=%q; expected native (default), rfc7587, or mlow", profile)
+	}
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
 		}
 	}
-	return 0, fmt.Errorf("WA_AUDIO_CODEC=%q is unavailable in this build", codec)
+	return string(b)
 }
 
 func (m audioMode) name() string {
-	if m == audioOpusNative {
+	switch m {
+	case audioOpusMLOW:
+		return "opus/mlow-escape"
+	case audioOpusNative:
 		return "opus-native/pt120"
+	case audioOpusRFC7587:
+		return "opus-rfc7587/pt111"
+	default:
+		return "mlow"
 	}
-	return "mlow"
 }
 
 func (m audioMode) format() media.AudioFormat {
-	if m == audioOpusNative {
+	switch m {
+	case audioOpusMLOW:
+		return media.AudioFormatOpusMLOW16kHz60ms
+	case audioOpusNative:
 		return media.AudioFormatOpus16kHz60ms
+	case audioOpusRFC7587:
+		return media.AudioFormatOpusRFC7587_16kHz60ms
+	default:
+		return media.AudioFormatMLOW16kHz60ms
 	}
-	return media.AudioFormatMLOW16kHz60ms
+}
+
+func (m audioMode) signalingRate() uint32 {
+	return m.format().SignalingRate
+}
+
+func (m audioMode) isOpus() bool {
+	return m == audioOpusMLOW || m == audioOpusNative || m == audioOpusRFC7587
+}
+
+func spawnOpusBridge(ctx context.Context, pcm *voip.PCMAudio, mode audioMode) (*voip.EncodedAudio, error) {
+	mlowEscape := mode == audioOpusMLOW
+	var encoder *voip.WAOpusEncoder
+	var err error
+	if mlowEscape {
+		encoder, err = voip.NewWAOpusEncoderMLOWEscape()
+	} else {
+		encoder, err = voip.NewWAOpusEncoder()
+	}
+	if err != nil {
+		return nil, err
+	}
+	decoder, err := voip.NewWAOpusDecoder()
+	if err != nil {
+		return nil, err
+	}
+	encoded := voip.NewEncodedAudio(3, 3)
+	go func() {
+		for {
+			frame, err := pcm.Frames().Recv(ctx)
+			if err != nil {
+				return
+			}
+			payload, err := encoder.Encode(frame)
+			if err != nil {
+				slog.Warn("Opus encode failed", "error", err)
+				continue
+			}
+			if encoded.EncodedFrames().Send(ctx, payload) != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		mlowDecoder := mlow.NewDecoder()
+		for {
+			frame, err := encoded.EncodedSink().Recv(ctx)
+			if err != nil {
+				return
+			}
+			switch frame.Codec {
+			case media.AudioCodecOpus:
+				var out []int16
+				if mlowEscape {
+					out, err = decoder.DecodeMLOWEscape(frame.Data)
+				} else {
+					out, err = decoder.Decode(frame.Data)
+				}
+				if err != nil {
+					slog.Warn("Opus decode failed", "error", err)
+					continue
+				}
+				_ = pcm.Playout().TrySend(append([]int16(nil), out...))
+			case media.AudioCodecMLOW:
+				redundancy := int32(0)
+				if frame.PayloadType == media.RTPPayloadTypeMLOWRed {
+					redundancy = 1
+				}
+				mlowDecoder.SetRedundancy(redundancy)
+				_ = pcm.Playout().TrySend(mlowSamplesToPCM16(mlowDecoder.Decode(frame.Data)))
+			}
+		}
+	}()
+	return encoded, nil
+}
+
+func mlowSamplesToPCM16(samples []float32) []int16 {
+	out := make([]int16, len(samples))
+	for i, sample := range samples {
+		v := sample * 32767
+		switch {
+		case v != v:
+			v = 0
+		case v < -32768:
+			v = -32768
+		case v > 32767:
+			v = 32767
+		}
+		out[i] = int16(v)
+	}
+	return out
+}
+
+func spawnFallbackOpusDecoder(ctx context.Context, speaker *voip.PCMAudio) *engine.Mailbox[[]byte] {
+	decoder, err := voip.NewWAOpusDecoder()
+	if err != nil {
+		slog.Error("failed to initialize fallback Opus decoder", "error", err)
+		return nil
+	}
+	payloads := engine.NewBoundedMailbox[[]byte](3)
+	go func() {
+		for {
+			payload, err := payloads.Recv(ctx)
+			if err != nil {
+				return
+			}
+			pcm, err := decoder.DecodeMLOWEscape(payload)
+			if err != nil {
+				slog.Debug("failed to decode MLOW escape payload", "error", err)
+				continue
+			}
+			_ = speaker.Playout().TrySend(append([]int16(nil), pcm...))
+		}
+	}()
+	return payloads
 }
 
 type inboundFailureStage uint8
@@ -168,6 +325,7 @@ type callState struct {
 	videoUI                 map[string]videoUI
 	starting                map[string]struct{}
 	terminatedDuringStartup map[string]struct{}
+	videoEndpoints          map[string]context.CancelFunc
 }
 
 func newCallState() *callState {
@@ -176,6 +334,7 @@ func newCallState() *callState {
 		videoUI:                 make(map[string]videoUI),
 		starting:                make(map[string]struct{}),
 		terminatedDuringStartup: make(map[string]struct{}),
+		videoEndpoints:          make(map[string]context.CancelFunc),
 	}
 }
 
@@ -230,7 +389,7 @@ func markCallMostRecent(order []string, callID string) []string {
 func (s *callState) registerHandle(callID string, handle *voip.CallHandle) {
 	if s.completeCallStartup(callID) {
 		handle.HangupLocal()
-		slog.Info("discarded media startup for already-ended call", "call_id", callID)
+		slog.Info(fmt.Sprintf("discarded media startup for already-ended call %s", callID))
 		return
 	}
 	s.mu.Lock()
@@ -246,7 +405,7 @@ func (s *callState) registerHandle(callID string, handle *voip.CallHandle) {
 			s.callOrder = removeCall(s.callOrder, callID)
 		}
 		s.mu.Unlock()
-		slog.Info("call media ended", "call_id", callID)
+		slog.Info(fmt.Sprintf("call %s media ended", callID))
 	}()
 }
 
@@ -258,6 +417,22 @@ func (s *callState) markVideo(callID string, ui *videoUI) {
 		return
 	}
 	s.videoUI[callID] = *ui
+}
+
+func (s *callState) clearPendingPeerVideo(callID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ui, ok := s.videoUI[callID]; ok && ui.kind == videoUIPendingPeerRequest {
+		delete(s.videoUI, callID)
+	}
+}
+
+func (s *callState) activatePeerVideoRequest(callID string, request engine.MediaVideoUpgradeToken) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ui, ok := s.videoUI[callID]; ok && ui == (videoUI{kind: videoUIPendingPeerRequest, request: request}) {
+		s.videoUI[callID] = videoUI{kind: videoUIActive}
+	}
 }
 
 func (s *callState) mostRecent() (string, *voip.CallHandle, *videoUI) {
@@ -275,19 +450,29 @@ func (s *callState) mostRecent() (string, *voip.CallHandle, *videoUI) {
 	return "", nil, nil
 }
 
+func (s *callState) replaceVideoEndpoints(callID string, stop context.CancelFunc) {
+	s.mu.Lock()
+	old := s.videoEndpoints[callID]
+	if stop == nil {
+		delete(s.videoEndpoints, callID)
+	} else {
+		s.videoEndpoints[callID] = stop
+	}
+	s.mu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
 type mediaFiles struct {
-	input       string
-	output      string
-	videoInput  string
-	videoOutput string
+	input  string
+	output string
 }
 
 func mediaFilesFromEnv() mediaFiles {
 	return mediaFiles{
-		input:       os.Getenv("WA_PCM_INPUT"),
-		output:      os.Getenv("WA_PCM_OUTPUT"),
-		videoInput:  os.Getenv("WA_VIDEO_INPUT"),
-		videoOutput: os.Getenv("WA_VIDEO_OUTPUT"),
+		input:  os.Getenv("WA_PCM_INPUT"),
+		output: os.Getenv("WA_PCM_OUTPUT"),
 	}
 }
 
@@ -315,51 +500,35 @@ type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }
 
-func splitAccessUnits(stream []byte) [][]byte {
-	var units [][]byte
-	var current []byte
-	sawVCL := false
-	flush := func() {
-		if len(current) > 0 && sawVCL {
-			units = append(units, current)
-		}
-		current = nil
-		sawVCL = false
-	}
-	for nal := range h264.SplitAnnexB(stream) {
-		if len(nal) == 0 {
-			continue
-		}
-		kind := h264.NalUnitType(nal)
-		isVCL := kind >= 1 && kind <= 5
-		if kind == 9 || (sawVCL && (isVCL || kind == 6 || kind == 7 || kind == 8)) {
-			flush()
-		}
-		current = append(current, 0, 0, 0, 1)
-		current = append(current, nal...)
-		sawVCL = sawVCL || isVCL
-	}
-	flush()
-	return units
-}
-
 type callMedia struct {
-	audio *voip.PCMAudio
-	video *voip.VideoPipe
+	audio   *voip.PCMAudio
+	encoded *voip.EncodedAudio
+	source  engine.VideoSource
+	sink    engine.VideoSink
 }
 
 func (m audioMode) callOptions(cm callMedia) voip.CallOptions {
-	opts := voip.CallOptions{AudioSource: cm.audio, AudioSink: cm.audio, StandardOpus: m == audioOpusNative}
-	if cm.video != nil {
-		opts.VideoSource, opts.VideoSink = cm.video, cm.video
+	var opts voip.CallOptions
+	if cm.encoded != nil {
+		opts = voip.CallOptions{EncodedSource: cm.encoded, EncodedSink: cm.encoded, EncodedFormat: m.format()}
+	} else {
+		opts = voip.CallOptions{AudioSource: cm.audio, AudioSink: cm.audio}
+	}
+	if cm.source != nil && cm.sink != nil {
+		opts.VideoSource, opts.VideoSink = cm.source, cm.sink
 	}
 	return opts
 }
 
-func startCallMedia(video bool) (callMedia, error) {
+func startCallAudio(ctx context.Context, mode audioMode) (callMedia, error) {
 	cm := callMedia{audio: voip.NewPCMAudio(8, 8)}
-	if video {
-		cm.video = voip.NewVideoPipe(3000, false)
+	if mode.isOpus() {
+		encoded, err := spawnOpusBridge(ctx, cm.audio, mode)
+		if err != nil {
+			cm.audio.Close()
+			return callMedia{}, err
+		}
+		cm.encoded = encoded
 	}
 	return cm, nil
 }
@@ -381,28 +550,19 @@ func pumpPCMInput(ctx context.Context, path string, audio *voip.PCMAudio) {
 	}()
 }
 
-func pumpCallMedia(ctx context.Context, files mediaFiles, callID string, cm callMedia) {
+func pumpCallAudio(ctx context.Context, files mediaFiles, callID string, audio *voip.PCMAudio) {
 	if files.input != "" {
-		pumpPCMInput(ctx, files.input, cm.audio)
+		pumpPCMInput(ctx, files.input, audio)
 	}
 	out, err := openOutput(files.output, callID)
 	if err != nil {
 		slog.Warn("cannot open PCM output", "error", err)
-	} else {
-		go func() {
-			defer out.Close()
-			_ = voip.DrainPCM16(ctx, cm.audio, out)
-		}()
-	}
-	if cm.video == nil {
 		return
 	}
-	if files.videoInput != "" {
-		go sendVideoFile(ctx, files.videoInput, cm.video)
-	}
-	if files.videoOutput != "" {
-		go receiveVideo(ctx, files.videoOutput, callID, cm.video)
-	}
+	go func() {
+		defer out.Close()
+		_ = voip.DrainPCM16(ctx, audio, out)
+	}()
 }
 
 type pacedReader struct {
@@ -429,51 +589,29 @@ func (p *pacedReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func sendVideoFile(ctx context.Context, path string, pipe *voip.VideoPipe) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		slog.Warn("cannot read video input", "error", err)
-		return
+func readPCMFrame(reader io.Reader, raw []byte) ([]int16, error) {
+	if _, err := io.ReadFull(reader, raw); err != nil {
+		return nil, err
 	}
-	units := splitAccessUnits(data)
-	if len(units) == 0 {
-		slog.Warn("video input holds no H.264 access units", "path", path)
-		return
+	pcm := make([]int16, len(raw)/2)
+	for i := range pcm {
+		pcm[i] = int16(uint16(raw[2*i]) | uint16(raw[2*i+1])<<8)
 	}
-	ticker := time.NewTicker(time.Second / 30)
-	defer ticker.Stop()
-	for i := 0; ; i = (i + 1) % len(units) {
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
-			return
-		}
-		if err := pipe.SendAccessUnit(ctx, units[i]); err != nil {
-			return
-		}
-	}
+	return pcm, nil
 }
 
-func receiveVideo(ctx context.Context, path, callID string, pipe *voip.VideoPipe) {
-	out, err := openOutput(path, callID)
-	if err != nil {
-		slog.Warn("cannot open video output", "error", err)
-		return
+func writePCMFrame(w io.Writer, pcm []int16) error {
+	buf := make([]byte, 2*len(pcm))
+	for i, sample := range pcm {
+		buf[2*i] = byte(sample)
+		buf[2*i+1] = byte(uint16(sample) >> 8)
 	}
-	defer out.Close()
-	for {
-		frame, err := pipe.Receive(ctx)
-		if err != nil {
-			return
-		}
-		if _, err := out.Write(frame.Data); err != nil {
-			return
-		}
-	}
+	_, err := w.Write(buf)
+	return err
 }
 
 func runLoopback(ctx context.Context, files mediaFiles) error {
-	slog.Info("voip loopback: PCM -> MLOW -> E2E-SRTP protect/unprotect -> MLOW -> PCM")
+	slog.Info("voip loopback: mic → Opus → E2E-SRTP protect/unprotect → Opus → speaker. Ctrl+C to stop.")
 	in, err := openInput(files.input)
 	if err != nil {
 		return err
@@ -484,6 +622,14 @@ func runLoopback(ctx context.Context, files mediaFiles) error {
 		return err
 	}
 	defer out.Close()
+	enc, err := voip.NewWAOpusEncoder()
+	if err != nil {
+		return err
+	}
+	dec, err := voip.NewWAOpusDecoder()
+	if err != nil {
+		return err
+	}
 	callKey := make([]byte, 32)
 	_, _ = rand.Read(callKey)
 	lid := "10000000000000:0@lid"
@@ -496,44 +642,119 @@ func runLoopback(ctx context.Context, files mediaFiles) error {
 	if !ok {
 		return errors.New("callKey too short for E2E keys")
 	}
-	enc := mlow.NewEncoder()
-	dec := mlow.NewDecoder()
 	reader := bufio.NewReader(in)
 	raw := make([]byte, frameSamples*2)
-	frames := 0
+	var frames uint64
 	for ctx.Err() == nil {
-		if _, err := io.ReadFull(reader, raw); err != nil {
+		pcm, err := readPCMFrame(reader, raw)
+		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
 			return err
 		}
-		pcm := make([]int16, frameSamples)
-		for i := range pcm {
-			pcm[i] = int16(uint16(raw[2*i]) | uint16(raw[2*i+1])<<8)
-		}
-		payload, err := enc.EncodeInt16Into(nil, pcm)
+		opus, err := enc.Encode(pcm)
 		if err != nil {
 			return err
 		}
-		packet := send.ProtectAudio(payload)
-		if _, decoded, ok := recv.UnprotectAudio(packet); ok {
-			pcmOut := voip.Float32ToPCM16(dec.Decode(decoded))
-			buf := make([]byte, 2*len(pcmOut))
-			for i, sample := range pcmOut {
-				buf[2*i] = byte(sample)
-				buf[2*i+1] = byte(uint16(sample) >> 8)
-			}
-			if _, err := out.Write(buf); err != nil {
+		packet := send.ProtectAudio(opus)
+		if _, opusOut, ok := recv.UnprotectAudio(packet); ok {
+			decoded, err := dec.Decode(opusOut)
+			if err != nil {
 				return err
 			}
+			_ = writePCMFrame(out, decoded)
 		}
 		frames++
 		if frames%100 == 0 {
-			slog.Info("frames piped through the voip stack", "frames", frames, "seconds", frames*60/1000)
+			slog.Info(fmt.Sprintf("%d frames piped through the voip stack (%ds)", frames, frames*60/1000))
 		}
 	}
 	return nil
+}
+
+func videoStateName(state signaling.VideoState) string {
+	switch state {
+	case signaling.VideoDisabled:
+		return "Disabled"
+	case signaling.VideoEnabled:
+		return "Enabled"
+	case signaling.VideoPaused:
+		return "Paused"
+	case signaling.VideoUpgradeRequest:
+		return "UpgradeRequest"
+	case signaling.VideoUpgradeAccept:
+		return "UpgradeAccept"
+	case signaling.VideoUpgradeReject:
+		return "UpgradeReject"
+	case signaling.VideoStopped:
+		return "Stopped"
+	case signaling.VideoUpgradeRejectByTimeout:
+		return "UpgradeRejectByTimeout"
+	case signaling.VideoUpgradeCancel:
+		return "UpgradeCancel"
+	case signaling.VideoUpgradeCancelByTimeout:
+		return "UpgradeCancelByTimeout"
+	case signaling.VideoUnknownPeer:
+		return "UnknownPeer"
+	case signaling.VideoUpgradeRequestV2:
+		return "UpgradeRequestV2"
+	case signaling.VideoError:
+		return "Error"
+	default:
+		return fmt.Sprintf("Unknown(%d)", state.Code())
+	}
+}
+
+func formatReportBlocks(blocks []media.RTCPReportBlock) string {
+	parts := make([]string, 0, len(blocks))
+	for _, report := range blocks {
+		parts = append(parts, fmt.Sprintf("0x%08x:loss=%d/%d highest=%d jitter=%d lsr=0x%08x dlsr=%d ext=%dB",
+			report.SSRC, report.FractionLost, report.CumulativeLost, report.ExtendedHighestSequence,
+			report.Jitter, report.LastSenderReport, report.DelaySinceLastSenderReport, len(report.ProfileExtension)))
+	}
+	return strings.Join(parts, ",")
+}
+
+func feedbackKind(packetType, format uint8) string {
+	switch {
+	case packetType == 205 && format == 1:
+		return "NACK"
+	case packetType == 206 && format == 1:
+		return "PLI"
+	case packetType == 206 && format == 4:
+		return "FIR"
+	case packetType == 206 && format == 15:
+		return "AFB"
+	default:
+		return "unknown"
+	}
+}
+
+func formatFeedback(feedback []media.RTCPFeedback) string {
+	parts := make([]string, 0, len(feedback))
+	for _, item := range feedback {
+		parts = append(parts, fmt.Sprintf("%s:sender=0x%08x/media=0x%08x/fci=%dB:%s",
+			feedbackKind(item.PacketType, item.Fmt), item.SenderSSRC, item.MediaSSRC, len(item.FCI), hex.EncodeToString(item.FCI)))
+	}
+	return strings.Join(parts, ",")
+}
+
+func requestsKeyframe(feedback []media.RTCPFeedback) bool {
+	for _, item := range feedback {
+		if item.PacketType == 206 && (item.Fmt == 1 || item.Fmt == 4) {
+			return true
+		}
+	}
+	return false
+}
+
+func hexList(values []uint32) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = strconv.FormatUint(uint64(v), 16)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
 }
 
 type bot struct {
@@ -547,120 +768,345 @@ type bot struct {
 	ctx    context.Context
 }
 
-func (b *bot) logEvents(callID string, handle *voip.CallHandle) {
+func callScopedContext(parent context.Context, handle *voip.CallHandle) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		select {
+		case <-handle.Ended():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func (b *bot) acceptPeerVideo(handle *voip.CallHandle, request engine.MediaVideoUpgradeToken) error {
+	return b.startMidCallVideo(handle, func(source engine.VideoSource, sink engine.VideoSink) error {
+		if err := handle.AcceptVideo(b.ctx, request, source, sink); err != nil {
+			return fmt.Errorf("accept_video: %w", err)
+		}
+		return nil
+	})
+}
+
+func (b *bot) startMidCallVideo(handle *voip.CallHandle, attach func(engine.VideoSource, engine.VideoSink) error) error {
+	opts, err := videoOptsFromProcessEnv()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := callScopedContext(b.ctx, handle)
+	src, err := spawnVideoSource(ctx, opts)
+	if err != nil {
+		cancel()
+		return err
+	}
+	sink, err := spawnVideoSink(ctx, opts, handle.CallID(), keyframeRecovery(handle))
+	if err != nil {
+		cancel()
+		return err
+	}
+	if err := attach(src, sink); err != nil {
+		cancel()
+		return err
+	}
+	b.state.replaceVideoEndpoints(handle.CallID(), cancel)
+	return nil
+}
+
+func (b *bot) spawnCallEventListener(ctx context.Context, handle *voip.CallHandle, speaker *voip.PCMAudio, autoVideo bool) {
 	events := handle.TakeEvents()
 	if events == nil {
+		slog.Warn("call event receiver already owned by another consumer")
 		return
 	}
+	fallbackOpus := spawnFallbackOpusDecoder(ctx, speaker)
+	callID := handle.CallID()
 	go func() {
+		peerVideoReceiverConfirmed := false
+		peerKeyframeRequestLogged := false
 		for {
-			event, err := events.Recv(b.ctx)
+			event, err := events.Recv(ctx)
 			if err != nil {
 				return
 			}
-			switch evt := event.(type) {
-			case engine.PeerVideoStateChangedEvent:
-				slog.Info("peer video state", "call_id", callID, "state", evt.State)
-				if evt.UpgradeToken != nil {
-					b.state.markVideo(callID, &videoUI{kind: videoUIPendingPeerRequest, request: *evt.UpgradeToken})
-					slog.Info("peer requests video; press v + Enter to accept", "call_id", callID)
+			switch ev := event.(type) {
+			case engine.RelayAllocatedEvent:
+				slog.Info("relay allocate acknowledged — media path live")
+			case engine.RelayAllocateFailedEvent:
+				slog.Warn(fmt.Sprintf("relay rejected the allocate (STUN error %d) — media never came up", ev.Code))
+			case engine.RelayAllocateTimedOutEvent:
+				slog.Warn("relay never acked the allocate (wedged relay) — media never came up")
+			case engine.ForeignAudioEvent:
+				if fallbackOpus != nil {
+					_ = fallbackOpus.TrySend(ev.Data)
 				}
+			case engine.AudioFormatMismatchEvent:
+				slog.Error(fmt.Sprintf("peer selected incompatible audio rates %v; expected %d", ev.ReceivedRates, ev.ExpectedRate))
+			case engine.RTCPReceivedEvent:
+				blocks := formatReportBlocks(ev.ReportBlocks)
+				feedback := formatFeedback(ev.Feedback)
+				if ev.ReportsVideo && !peerVideoReceiverConfirmed {
+					slog.Info(fmt.Sprintf("peer RTCP confirms receipt of our outbound video stream: blocks=[%s] feedback=[%s]", blocks, feedback))
+					peerVideoReceiverConfirmed = true
+				}
+				if requestsKeyframe(ev.Feedback) && !peerKeyframeRequestLogged {
+					slog.Info(fmt.Sprintf("peer requests an outbound keyframe: [%s]", feedback))
+					peerKeyframeRequestLogged = true
+				}
+				slog.Debug(fmt.Sprintf("peer RTCP PT=%v sender=0x%08x refs=%s reports_audio=%t reports_video=%t blocks=[%s] feedback=[%s]",
+					ev.PacketTypes, ev.SenderSSRC, hexList(ev.ReferencedSSRCs), ev.ReportsAudio, ev.ReportsVideo, blocks, feedback))
+			case engine.OutboundMediaDroppedEvent:
+				slog.Warn(fmt.Sprintf("relay-send backpressure: dropped %d complete video AUs / %d packets", ev.VideoAccessUnits, ev.Packets))
+			case engine.PeerVideoStateChangedEvent:
+				b.handlePeerVideoState(handle, callID, ev, autoVideo)
 			case engine.VideoKeyframeNeededEvent:
-				handle.RequestPeerKeyframe(engine.MediaKeyframeCoalesced)
-			default:
-				slog.Info("call event", "call_id", callID, "event", fmt.Sprintf("%T", event))
+				slog.Info(fmt.Sprintf("engine wants a keyframe; this encoder makes one every %ds and cannot be asked", gopSeconds))
 			}
 		}
 	}()
 }
 
-func (b *bot) startMedia(callID string, start func(voip.CallOptions) (*voip.CallHandle, error)) (*voip.CallHandle, error) {
-	cm, err := startCallMedia(b.video)
+func (b *bot) handlePeerVideoState(handle *voip.CallHandle, callID string, ev engine.PeerVideoStateChangedEvent, autoVideo bool) {
+	if _, _, ok := handle.VideoStates(); !ok {
+		slog.Debug("ignoring queued video state for an ended or replaced call")
+		return
+	}
+	if handle.GroupState() != nil {
+		slog.Info(fmt.Sprintf("participant %s video %s", ev.Source.String(), videoStateName(ev.State)))
+		return
+	}
+	switch ev.State {
+	case signaling.VideoUpgradeRequest, signaling.VideoUpgradeRequestV2:
+		if ev.UpgradeToken == nil {
+			slog.Info("concurrent video upgrade resolved automatically")
+			return
+		}
+		request := *ev.UpgradeToken
+		b.state.markVideo(callID, &videoUI{kind: videoUIPendingPeerRequest, request: request})
+		if autoVideo {
+			slog.Info("peer asked for video — auto-accepting (--video)")
+			go func() {
+				if err := b.acceptPeerVideo(handle, request); err != nil {
+					slog.Warn(fmt.Sprintf("accepting peer video failed: %v", err))
+				} else {
+					b.state.activatePeerVideoRequest(callID, request)
+				}
+			}()
+		} else {
+			slog.Info("peer asked for video — press `v` + Enter to accept")
+		}
+	case signaling.VideoUpgradeAccept, signaling.VideoEnabled:
+		slog.Info(fmt.Sprintf("peer video %s — inbound video should start flowing", videoStateName(ev.State)))
+	case signaling.VideoStopped:
+		slog.Info("peer stopped its video")
+		b.state.clearPendingPeerVideo(callID)
+	case signaling.VideoDisabled, signaling.VideoUpgradeReject, signaling.VideoUpgradeRejectByTimeout,
+		signaling.VideoUpgradeCancel, signaling.VideoUpgradeCancelByTimeout, signaling.VideoError:
+		slog.Info(fmt.Sprintf("video upgrade ended (%s)", videoStateName(ev.State)))
+		b.state.markVideo(callID, nil)
+	default:
+		slog.Info(fmt.Sprintf("peer video state: %s", videoStateName(ev.State)))
+	}
+}
+
+type mediaStartError struct {
+	stage inboundFailureStage
+	err   error
+}
+
+func (e *mediaStartError) Error() string { return e.err.Error() }
+
+func (e *mediaStartError) Unwrap() error { return e.err }
+
+func (b *bot) prepareVideo(ctx context.Context, tag string) (engine.VideoSource, engine.VideoSink, *deferredKeyframeSlot, error) {
+	opts, err := videoOptsFromProcessEnv()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	handle, err := start(b.audio.callOptions(cm))
+	onLoss, slot := deferredKeyframeRecovery()
+	src, err := spawnVideoSource(ctx, opts)
 	if err != nil {
-		cm.audio.Close()
-		return nil, err
+		return nil, nil, nil, err
 	}
-	if callID == "" {
-		callID = handle.CallID()
+	sink, err := spawnVideoSink(ctx, opts, tag, onLoss)
+	if err != nil {
+		src.Close()
+		return nil, nil, nil, err
 	}
+	return src, sink, slot, nil
+}
+
+func (b *bot) startMedia(call *signaling.IncomingCall, callID string, initialVideo, autoVideo bool) (*voip.CallHandle, error) {
 	mediaCtx, cancel := context.WithCancel(b.ctx)
-	go func() {
-		<-handle.Ended()
-		cancel()
+	cm, slot, err := func() (callMedia, *deferredKeyframeSlot, error) {
+		cm, err := startCallAudio(mediaCtx, b.audio)
+		if err != nil {
+			return callMedia{}, nil, err
+		}
+		slog.Info("connecting media via client.Accept(..)…")
+		var slot *deferredKeyframeSlot
+		if initialVideo {
+			cm.source, cm.sink, slot, err = b.prepareVideo(mediaCtx, callID)
+			if err != nil {
+				cm.audio.Close()
+				return callMedia{}, nil, err
+			}
+		}
+		if b.state.peerTerminatedDuringStartup(callID) {
+			cm.audio.Close()
+			return callMedia{}, nil, errors.New("peer ended the call during media preparation")
+		}
+		return cm, slot, nil
 	}()
-	pumpCallMedia(mediaCtx, b.files, callID, cm)
-	if b.video {
-		b.state.markVideo(callID, &videoUI{kind: videoUIActive})
+	if err != nil {
+		cancel()
+		return nil, &mediaStartError{stage: stageLocalPreparation, err: err}
 	}
-	b.logEvents(callID, handle)
+	handle, err := b.client.Accept(b.ctx, call, voip.AcceptOptions{CallOptions: b.audio.callOptions(cm)})
+	if err != nil {
+		cancel()
+		cm.audio.Close()
+		return nil, &mediaStartError{stage: stageFacade, err: fmt.Errorf("accept media: %w", err)}
+	}
+	b.finishMediaStart(mediaCtx, cancel, handle, cm, slot, initialVideo, autoVideo, callID)
+	suffix := ""
+	if initialVideo {
+		suffix = " video on."
+	}
+	slog.Info(fmt.Sprintf("%s media flow live for call %s — speak into the mic.%s", b.audio.name(), handle.CallID(), suffix))
 	return handle, nil
 }
 
-func (b *bot) respondToOffer(call *signaling.IncomingCall) {
-	offer, ok := call.Action.(signaling.OfferAction)
-	if !ok {
-		return
+func (b *bot) finishMediaStart(mediaCtx context.Context, cancel context.CancelFunc, handle *voip.CallHandle, cm callMedia, slot *deferredKeyframeSlot, video, autoVideo bool, callID string) {
+	if slot != nil {
+		slot.set(handle)
 	}
+	go func() {
+		select {
+		case <-handle.Ended():
+		case <-mediaCtx.Done():
+		}
+		cancel()
+	}()
+	pumpCallAudio(mediaCtx, b.files, callID, cm.audio)
+	if video {
+		b.state.markVideo(handle.CallID(), &videoUI{kind: videoUIActive})
+	}
+	b.spawnCallEventListener(mediaCtx, handle, cm.audio, autoVideo)
+}
+
+func (b *bot) placeOutgoingCall(peer types.JID, video bool) (*voip.CallHandle, error) {
+	mediaCtx, cancel := context.WithCancel(b.ctx)
+	cm, err := startCallAudio(mediaCtx, b.audio)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	slog.Info(fmt.Sprintf("placing call to %s via client.CallDirect(..)…", peer.String()))
+	var slot *deferredKeyframeSlot
+	if video {
+		cm.source, cm.sink, slot, err = b.prepareVideo(mediaCtx, "outgoing")
+		if err != nil {
+			cancel()
+			cm.audio.Close()
+			return nil, err
+		}
+	}
+	handle, err := b.client.CallDirect(b.ctx, peer, b.audio.callOptions(cm))
+	if err != nil {
+		cancel()
+		cm.audio.Close()
+		return nil, fmt.Errorf("place call: %w", err)
+	}
+	b.finishMediaStart(mediaCtx, cancel, handle, cm, slot, video, video, handle.CallID())
+	suffix := ""
+	if video {
+		suffix = " video call."
+	}
+	slog.Info(fmt.Sprintf("%s offer sent for call %s — waiting for the peer's relay to connect media.%s", b.audio.name(), handle.CallID(), suffix))
+	return handle, nil
+}
+
+func (b *bot) respondToOffer(call *signaling.IncomingCall, offer signaling.OfferAction) error {
 	action := "rejecting"
 	if b.accept {
 		action = "accepting"
 	}
-	slog.Info("incoming call", "call_id", offer.CallID, "from", call.From.String(), "action", action)
+	slog.Info(fmt.Sprintf("incoming call %s from %s (%s)", offer.CallID, call.From.String(), action))
 	if !b.accept {
 		if err := b.client.Reject(b.ctx, call); err != nil {
-			slog.Warn("send reject failed", "error", err)
+			return fmt.Errorf("send reject: %w", err)
 		}
-		return
+		return nil
 	}
-	rate := b.audio.format().SignalingRate
-	if len(offer.Audio) > 0 {
-		offered := false
-		for _, codec := range offer.Audio {
-			if strings.EqualFold(codec.Enc, "opus") && codec.Rate == rate {
-				offered = true
-			}
+	if !offerCarriesRate(offer.Audio, b.audio.signalingRate()) {
+		if err := b.client.Reject(b.ctx, call); err != nil {
+			return fmt.Errorf("reject incompatible audio offer: %w", err)
 		}
-		if !offered {
-			_ = b.client.Reject(b.ctx, call)
-			slog.Warn("peer did not offer the selected signaling rate", "audio", b.audio.name(), "rate", rate)
-			return
+		return fmt.Errorf("peer did not offer %s signaling rate %d", b.audio.name(), b.audio.signalingRate())
+	}
+	return nil
+}
+
+func offerCarriesRate(offered []signaling.CallAudioCodec, rate uint32) bool {
+	if len(offered) == 0 {
+		return true
+	}
+	for _, codec := range offered {
+		if strings.EqualFold(codec.Enc, "opus") && codec.Rate == rate {
+			return true
 		}
 	}
-	b.state.beginCallStartup(offer.CallID)
+	return false
+}
+
+func (b *bot) onOffer(call *signaling.IncomingCall, offer signaling.OfferAction) {
+	initialVideo := b.video && offer.IsVideo
+	autoVideo := b.video
+	callID := offer.CallID
+	b.state.beginCallStartup(callID)
 	go func() {
-		handle, err := b.startMedia(offer.CallID, func(opts voip.CallOptions) (*voip.CallHandle, error) {
-			if b.video && !offer.IsVideo {
-				opts.VideoSource, opts.VideoSink = nil, nil
-			}
-			return b.client.Accept(b.ctx, call, voip.AcceptOptions{CallOptions: opts, LocalOnlyOnCancel: true})
-		})
-		if err != nil {
-			peerEnded := b.state.completeCallStartup(offer.CallID)
-			slog.Error("accept failed", "call_id", offer.CallID, "error", err)
-			if shouldRejectFailedMediaStart(stageFacade, peerEnded) {
-				_ = b.client.Reject(b.ctx, call)
-			}
+		if err := b.respondToOffer(call, offer); err != nil {
+			slog.Error(fmt.Sprintf("call signaling failed: %v", err))
+			b.state.completeCallStartup(callID)
 			return
 		}
-		b.state.registerHandle(offer.CallID, handle)
+		if !b.accept {
+			b.state.completeCallStartup(callID)
+			return
+		}
+		handle, err := b.startMedia(call, callID, initialVideo, autoVideo)
+		if err != nil {
+			stage := stageFacade
+			var startErr *mediaStartError
+			if errors.As(err, &startErr) {
+				stage = startErr.stage
+			}
+			peerAlreadyEnded := b.state.completeCallStartup(callID)
+			if shouldRejectFailedMediaStart(stage, peerAlreadyEnded) {
+				if rejectErr := b.client.Reject(b.ctx, call); rejectErr != nil {
+					slog.Warn(fmt.Sprintf("failed to reject call after local media setup failed: %v", rejectErr))
+				}
+			}
+			slog.Warn(fmt.Sprintf("inbound media failed: %v", err))
+			return
+		}
+		b.state.registerHandle(callID, handle)
 	}()
 }
 
 func (b *bot) handleEvent(evt any) {
 	switch e := evt.(type) {
 	case *signaling.IncomingCall:
-		if _, ok := e.Action.(signaling.OfferAction); ok {
-			b.respondToOffer(e)
-			return
+		switch action := e.Action.(type) {
+		case signaling.OfferAction:
+			b.onOffer(e, action)
+		case signaling.TerminateAction:
+			slog.Info(fmt.Sprintf("peer ended call %s", action.CallID))
+			b.state.recordPeerTerminate(action.CallID)
 		}
-		if term, ok := e.Action.(signaling.TerminateAction); ok {
-			b.state.recordPeerTerminate(term.CallID)
-			slog.Info("peer terminated", "call_id", term.CallID)
-		}
+	case *signaling.MissedCall:
+		slog.Info(fmt.Sprintf("missed call %s from %s (offline-delivered)", e.CallID, e.From.String()))
 	case *events.Connected:
 		slog.Info("connected")
 	}
@@ -675,80 +1121,103 @@ func stdinUIEnabled(files mediaFiles, terminal bool) bool {
 	return terminal && files.input != "-"
 }
 
-func (b *bot) runStdinUI() {
+func (b *bot) spawnStdinUI() {
 	if !stdinUIEnabled(b.files, stdinIsTerminal()) {
 		return
 	}
-	slog.Info("during a call: v + Enter toggles video, q + Enter hangs up")
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		callID, handle, ui := b.state.mostRecent()
-		if handle == nil {
-			slog.Info("no live call")
-			continue
-		}
-		switch line {
-		case "v":
-			b.toggleVideo(callID, handle, ui)
-		case "q":
-			slog.Info("hanging up", "call_id", callID)
-			term := handle.Terminate(b.ctx)
-			switch term.Kind {
-			case voip.CallTerminationLocalOnly:
-				slog.Warn("terminate to the peer is unconfirmed; ended locally", "error", term.Err)
-			case voip.CallTerminationPartlyNotified:
-				slog.Warn("terminate partly delivered", "notified", term.Notified, "unconfirmed", term.Unconfirmed)
+	slog.Info("during a call: `v` + Enter toggles video, `q` + Enter hangs up")
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-b.ctx.Done():
+				return
 			}
-		case "":
-		default:
-			slog.Info("unknown command; v toggles video, q hangs up", "input", line)
 		}
+	}()
+	go func() {
+		for {
+			var line string
+			var ok bool
+			select {
+			case line, ok = <-lines:
+				if !ok {
+					return
+				}
+			case <-b.ctx.Done():
+				return
+			}
+			b.handleStdinLine(line)
+		}
+	}()
+}
+
+func (b *bot) handleStdinLine(line string) {
+	callID, handle, ui := b.state.mostRecent()
+	if handle == nil {
+		slog.Info("no live call")
+		return
+	}
+	switch command := strings.TrimSpace(line); command {
+	case "v":
+		b.toggleVideo(callID, handle, ui)
+	case "q":
+		slog.Info(fmt.Sprintf("hanging up %s", callID))
+		term := handle.Terminate(b.ctx)
+		switch term.Kind {
+		case voip.CallTerminationLocalOnly:
+			slog.Warn(fmt.Sprintf("terminate to the peer is unconfirmed (%v); ended locally", term.Err))
+		case voip.CallTerminationPartlyNotified:
+			slog.Warn(fmt.Sprintf("terminate reached %d device(s), %d unconfirmed", term.Notified, term.Unconfirmed))
+		}
+	case "":
+	default:
+		slog.Info(fmt.Sprintf("unknown command %q — `v` toggles video, `q` hangs up", command))
 	}
 }
 
 func (b *bot) toggleVideo(callID string, handle *voip.CallHandle, ui *videoUI) {
 	switch {
 	case ui != nil && ui.kind == videoUIActive:
+		slog.Info("stopping video (downgrade to audio)")
 		if err := handle.StopVideo(b.ctx); err != nil {
-			slog.Warn("stop video failed", "error", err)
+			slog.Warn(fmt.Sprintf("stop_video failed: %v", err))
 			return
 		}
+		b.state.replaceVideoEndpoints(callID, nil)
 		b.state.markVideo(callID, nil)
-	default:
-		pipe := voip.NewVideoPipe(3000, false)
-		mediaCtx, cancel := context.WithCancel(b.ctx)
-		go func() {
-			<-handle.Ended()
-			cancel()
-		}()
-		var err error
-		if ui != nil && ui.kind == videoUIPendingPeerRequest {
-			err = handle.AcceptVideo(b.ctx, ui.request, pipe, pipe)
-		} else {
-			err = handle.StartVideo(b.ctx, pipe, pipe)
-		}
-		if err != nil {
-			cancel()
-			slog.Warn("video upgrade failed", "error", err)
+	case ui != nil && ui.kind == videoUIPendingPeerRequest:
+		slog.Info("accepting the peer's video request")
+		if err := b.acceptPeerVideo(handle, ui.request); err != nil {
+			slog.Warn(fmt.Sprintf("accept_video failed: %v", err))
 			return
 		}
-		if b.files.videoInput != "" {
-			go sendVideoFile(mediaCtx, b.files.videoInput, pipe)
-		}
-		if b.files.videoOutput != "" {
-			go receiveVideo(mediaCtx, b.files.videoOutput, callID, pipe)
+		b.state.activatePeerVideoRequest(callID, ui.request)
+	default:
+		slog.Info("requesting video upgrade")
+		err := b.startMidCallVideo(handle, func(source engine.VideoSource, sink engine.VideoSink) error {
+			if err := handle.StartVideo(b.ctx, source, sink); err != nil {
+				return fmt.Errorf("start_video: %w", err)
+			}
+			return nil
+		})
+		if err != nil {
+			slog.Warn(fmt.Sprintf("video upgrade failed: %v", err))
+			return
 		}
 		b.state.markVideo(callID, &videoUI{kind: videoUIActive})
 	}
 }
 
-func runBot(ctx context.Context, command cliCommand) error {
+func runBot(ctx context.Context, command cliCommand, peer types.JID) error {
 	audio, err := audioModeFromEnv(os.LookupEnv)
 	if err != nil {
 		return err
 	}
-	slog.Info("selected audio", "codec", audio.name(), "signaling_rate", audio.format().SignalingRate)
+	slog.Info(fmt.Sprintf("selected %s audio (signaling rate %d)", audio.name(), audio.signalingRate()))
 	container, device, err := openDevice(ctx, sessionDBPath)
 	if err != nil {
 		return err
@@ -775,27 +1244,27 @@ func runBot(ctx context.Context, command cliCommand) error {
 	}
 	defer wa.Disconnect()
 	if command.kind == cliCall {
-		peer, err := voip.ParseTarget(command.jid)
-		if err != nil {
-			return fmt.Errorf("bad jid: %w", err)
-		}
-		go b.placeOutgoingCall(peer)
+		go b.dialWhenReady(peer, command.video)
 	} else {
 		mode := "auto-reject"
 		if command.accept {
 			mode = "auto-accept"
 		}
-		slog.Warn("listening for calls; Ctrl+C to exit", "mode", mode, "audio", audio.name(), "video", command.video)
+		videoSuffix := ""
+		if command.video {
+			videoSuffix = ", video"
+		}
+		slog.Warn(fmt.Sprintf("listening for calls (%s, %s%s). Ctrl+C to exit.", mode, audio.name(), videoSuffix))
 	}
 	if command.accept || command.kind == cliCall {
-		go b.runStdinUI()
+		b.spawnStdinUI()
 	}
 	<-ctx.Done()
 	slog.Info("shutting down")
 	return nil
 }
 
-func (b *bot) placeOutgoingCall(peer types.JID) {
+func (b *bot) dialWhenReady(peer types.JID, video bool) {
 	deadline := time.Now().Add(60 * time.Second)
 	for !b.wa.IsLoggedIn() {
 		if time.Now().After(deadline) || b.ctx.Err() != nil {
@@ -804,16 +1273,12 @@ func (b *bot) placeOutgoingCall(peer types.JID) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	handle, err := b.startMedia("", func(opts voip.CallOptions) (*voip.CallHandle, error) {
-		return b.client.CallDirect(b.ctx, peer, opts)
-	})
+	handle, err := b.placeOutgoingCall(peer, video)
 	if err != nil {
-		slog.Error("call failed", "error", err)
+		slog.Error(fmt.Sprintf("call failed: %v", err))
 		return
 	}
-	callID := handle.CallID()
-	slog.Info("calling", "call_id", callID, "peer", peer.String())
-	b.state.registerHandle(callID, handle)
+	b.state.registerHandle(handle.CallID(), handle)
 }
 
 const (
@@ -871,18 +1336,30 @@ func watchPairing(qr <-chan whatsmeow.QRChannelItem) {
 }
 
 func run(ctx context.Context, argv []string) error {
+	slog.Info(fmt.Sprintf("voip run pid=%d", os.Getpid()))
 	command := parseCLI(argv)
-	if videoSourceIsIgnored(command, os.Getenv("WA_VIDEO_INPUT") != "") {
-		slog.Warn("WA_VIDEO_INPUT is set, but --video is missing; outbound video is disabled")
+	_, videoInputIsSet := os.LookupEnv("WA_VIDEO_INPUT")
+	if videoSourceIsIgnored(command, videoInputIsSet) {
+		slog.Warn("WA_VIDEO_INPUT is set, but --video is missing; outbound video is disabled. Keep --video on the same shell command line.")
 	}
 	switch command.kind {
 	case cliLoopback:
 		if command.video {
-			return errors.New("video loopback requires a camera pipeline; use listen or call with --video")
+			opts, err := videoOptsFromProcessEnv()
+			if err != nil {
+				return err
+			}
+			return runVideoLoopback(ctx, opts)
 		}
 		return runLoopback(ctx, mediaFilesFromEnv())
-	case cliListen, cliCall:
-		return runBot(ctx, command)
+	case cliListen:
+		return runBot(ctx, command, types.JID{})
+	case cliCall:
+		peer, err := voip.ParseTarget(command.jid)
+		if err != nil {
+			return fmt.Errorf("bad jid: %w", err)
+		}
+		return runBot(ctx, command, peer)
 	default:
 		fmt.Fprintln(os.Stderr, usageText)
 		return nil

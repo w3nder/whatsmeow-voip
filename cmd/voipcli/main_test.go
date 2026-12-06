@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,8 @@ import (
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 
+	voip "github.com/w3nder/whatsmeow-voip"
+	"github.com/w3nder/whatsmeow-voip/engine"
 	"github.com/w3nder/whatsmeow-voip/media"
 )
 
@@ -117,33 +120,177 @@ func TestAudioModeFromEnv(t *testing.T) {
 			return v, ok
 		}
 	}
-	if mode, err := audioModeFromEnv(env(nil)); err != nil || mode.format() != media.AudioFormatMLOW16kHz60ms {
-		t.Fatalf("default = %v %v", mode, err)
+	cases := []struct {
+		values map[string]string
+		want   audioMode
+	}{
+		{nil, audioMLOW},
+		{map[string]string{"WA_AUDIO_CODEC": "MLOW"}, audioMLOW},
+		{map[string]string{"WA_AUDIO_CODEC": "OPUS"}, audioOpusNative},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "native"}, audioOpusNative},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "Standard"}, audioOpusNative},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "pt120"}, audioOpusNative},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "RFC7587"}, audioOpusRFC7587},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "pt111"}, audioOpusRFC7587},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "mlow"}, audioOpusMLOW},
+		{map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "MLOW-Escape"}, audioOpusMLOW},
+		{map[string]string{"WA_AUDIO_CODEC": "Opus-PT111", "WA_AUDIO_PROFILE": "bogus"}, audioOpusRFC7587},
+		{map[string]string{"WA_AUDIO_PROFILE": "rfc7587"}, audioMLOW},
 	}
-	if mode, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "OPUS"})); err != nil || mode.format() != media.AudioFormatOpus16kHz60ms {
-		t.Fatalf("opus = %v %v", mode, err)
+	for _, c := range cases {
+		if mode, err := audioModeFromEnv(env(c.values)); err != nil || mode != c.want {
+			t.Fatalf("%v: got %v %v want %v", c.values, mode, err, c.want)
+		}
 	}
-	if _, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "rfc7587"})); err == nil {
-		t.Fatal("unsupported profile must fail")
+	_, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": "Bogus"}))
+	if err == nil || err.Error() != `unknown WA_AUDIO_PROFILE="bogus"; expected native (default), rfc7587, or mlow` {
+		t.Fatalf("profile error = %v", err)
 	}
-	if _, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "aac"})); err == nil {
-		t.Fatal("unknown codec must fail")
+	if _, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "opus", "WA_AUDIO_PROFILE": ""})); err == nil {
+		t.Fatal("an empty profile is not the default")
+	}
+	_, err = audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": "AAC"}))
+	if err == nil || err.Error() != `WA_AUDIO_CODEC="aac" is unavailable in this build; compile the matching voip-mlow/voip-opus feature` {
+		t.Fatalf("codec error = %v", err)
+	}
+	if _, err := audioModeFromEnv(env(map[string]string{"WA_AUDIO_CODEC": ""})); err == nil {
+		t.Fatal("an empty codec is not the default")
 	}
 }
 
-func TestSplitAccessUnitsGroupsParameterSetsWithTheirSlice(t *testing.T) {
-	stream := []byte{
-		0, 0, 0, 1, 0x67, 1,
-		0, 0, 0, 1, 0x68, 2,
-		0, 0, 0, 1, 0x65, 3,
-		0, 0, 0, 1, 0x41, 4,
+func TestAudioModeNamesAndFormats(t *testing.T) {
+	cases := []struct {
+		mode   audioMode
+		name   string
+		format media.AudioFormat
+	}{
+		{audioMLOW, "mlow", media.AudioFormatMLOW16kHz60ms},
+		{audioOpusMLOW, "opus/mlow-escape", media.AudioFormatOpusMLOW16kHz60ms},
+		{audioOpusNative, "opus-native/pt120", media.AudioFormatOpus16kHz60ms},
+		{audioOpusRFC7587, "opus-rfc7587/pt111", media.AudioFormatOpusRFC7587_16kHz60ms},
 	}
-	units := splitAccessUnits(stream)
-	if len(units) != 2 {
-		t.Fatalf("units = %d", len(units))
+	for _, c := range cases {
+		if c.mode.name() != c.name || c.mode.format() != c.format || c.mode.signalingRate() != 16_000 {
+			t.Fatalf("%v: %s %+v", c.mode, c.mode.name(), c.mode.format())
+		}
 	}
-	if !bytes.Contains(units[0], []byte{0x67, 1}) || !bytes.Contains(units[0], []byte{0x65, 3}) {
-		t.Fatalf("first unit = %x", units[0])
+}
+
+func TestNativeOpusModeKeepsCodecAndClockNegotiationAligned(t *testing.T) {
+	native := audioOpusNative
+	if native.format().RTPPayloadType != media.RTPPayloadTypeWhatsAppAudio || native.format().RTPClockRate != 16_000 {
+		t.Fatalf("native = %+v", native.format())
+	}
+	rfc7587 := audioOpusRFC7587
+	if rfc7587.format().RTPPayloadType != media.RTPPayloadTypeOpus || rfc7587.format().RTPClockRate != 48_000 {
+		t.Fatalf("rfc7587 = %+v", rfc7587.format())
+	}
+}
+
+func TestOpusBridgeRecoversAfterBadInputFrame(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pcm := voip.NewPCMAudio(2, 2)
+	encoded, err := spawnOpusBridge(ctx, pcm, audioOpusNative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pcm.Frames().Send(ctx, make([]int16, frameSamples-1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pcm.Frames().Send(ctx, make([]int16, frameSamples)); err != nil {
+		t.Fatal(err)
+	}
+	recvCtx, recvCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer recvCancel()
+	payload, err := encoded.EncodedFrames().Recv(recvCtx)
+	if err != nil {
+		t.Fatalf("encoder worker must continue: %v", err)
+	}
+	if len(payload) == 0 {
+		t.Fatal("empty payload")
+	}
+}
+
+func TestFallbackOpusDecoderDeliversPCM(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	encoder, err := voip.NewWAOpusEncoderMLOWEscape()
+	if err != nil {
+		t.Fatal(err)
+	}
+	voice := make([]int16, frameSamples)
+	for i := range voice {
+		tt := float64(i) / 16_000
+		voice[i] = int16(16_000 * math.Sin(2*math.Pi*440*tt))
+	}
+	payload, err := encoder.Encode(voice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	speaker := voip.NewPCMAudio(2, 2)
+	fallback := spawnFallbackOpusDecoder(ctx, speaker)
+	if fallback == nil {
+		t.Fatal("fallback decoder must initialize")
+	}
+	if err := fallback.Send(ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	recvCtx, recvCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer recvCancel()
+	pcm, err := speaker.ReadFrame(recvCtx)
+	if err != nil {
+		t.Fatalf("decoder worker must respond: %v", err)
+	}
+	if len(pcm) != frameSamples {
+		t.Fatalf("pcm = %d samples", len(pcm))
+	}
+}
+
+func TestOpusBridgeRoundTripsEveryOpusProfile(t *testing.T) {
+	voice := make([]int16, frameSamples)
+	for i := range voice {
+		voice[i] = int16(16_000 * math.Sin(2*math.Pi*440*float64(i)/16_000))
+	}
+	for _, mode := range []audioMode{audioOpusNative, audioOpusRFC7587, audioOpusMLOW} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		pcm := voip.NewPCMAudio(2, 2)
+		encoded, err := spawnOpusBridge(ctx, pcm, mode)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if err := pcm.WriteFrame(ctx, voice); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		payload, err := encoded.EncodedFrames().Recv(ctx)
+		if err != nil {
+			cancel()
+			t.Fatalf("%s: %v", mode.name(), err)
+		}
+		if mode == audioOpusMLOW && !media.IsMLOWEmbeddedOpus(payload) {
+			cancel()
+			t.Fatalf("%s: payload %x is not an MLOW escape", mode.name(), payload)
+		}
+		frame := engine.MediaEncodedFrame{Format: mode.format(), Codec: media.AudioCodecOpus, Data: payload, PayloadType: mode.format().RTPPayloadType}
+		if err := encoded.EncodedSink().Send(ctx, frame); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		out, err := pcm.ReadFrame(ctx)
+		cancel()
+		if err != nil || len(out) != frameSamples {
+			t.Fatalf("%s: decoded %d samples, %v", mode.name(), len(out), err)
+		}
+	}
+}
+
+func TestMLOWSamplesToPCM16TruncatesAndClamps(t *testing.T) {
+	got := mlowSamplesToPCM16([]float32{0, 0.5, -0.5, 2, -2, float32(math.NaN())})
+	want := []int16{0, 16383, -16383, 32767, -32768, 0}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
 	}
 }
 
