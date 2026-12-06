@@ -10,3 +10,4 @@ _ref/
 *.db-wal
 /examples/bin/
 *.h264
+_local/

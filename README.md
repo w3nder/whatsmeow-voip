@@ -94,7 +94,6 @@ Veja [examples/README.md](examples/README.md) para rodar.
 - [Chamadas em grupo e links](docs/group-calls.md)
 - [Arquitetura](docs/architecture.md): pacotes e integração com o whatsmeow
 - [CLI](docs/cli.md): `voipcli` e suas variáveis de ambiente
-- [Migração do meowcaller](docs/gateway.md): passo a passo para o whatsmeow-gateway
 
 ## Testes
 
