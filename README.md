@@ -161,6 +161,10 @@ handle, err := calls.JoinCallLinkCall(ctx, link.URL(), signaling.CallLinkVideo, 
 
 Se o link exigir aprovação, a chamada fica na fase `CallPhaseWaitingRoom` até um administrador admitir a entrada.
 
+## Exemplos
+
+A pasta `examples/` tem dois programas curtos, um de áudio e um de vídeo, feitos para servir de modelo de uso da lib. Eles ficam num módulo Go separado, como o CLI. Veja `examples/README.md`.
+
 ## CLI de exemplo
 
 `cmd/voipcli` é um módulo Go separado (`github.com/w3nder/whatsmeow-voip/cmd/voipcli`), para que as dependências dele (SQLite e QR no terminal) não entrem no `go.mod` da biblioteca. Ele é um porte do `examples/voip-cli` do whatsapp-rust. Em vez de microfone, alto-falante e janela de vídeo, usa arquivos PCM/H.264 crus, stdin ou stdout.
