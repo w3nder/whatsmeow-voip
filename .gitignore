@@ -5,3 +5,6 @@ _ref/
 /voipcli
 /cmd/voipcli/voipcli
 *.db
+*.pcm
+*.db-shm
+*.db-wal
