@@ -75,6 +75,7 @@ type decryption struct {
 }
 
 type directHost struct {
+	nativeTestHost
 	state                 *DirectCallState
 	backend               *directBackend
 	mu                    sync.Mutex

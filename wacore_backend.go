@@ -84,12 +84,6 @@ func (b *MediaBackend) residentSession(key engine.MediaSessionKey) *engine.Resid
 	return ptr.Value()
 }
 
-func (b *MediaBackend) sessionCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.sessions)
-}
-
 func (b *MediaBackend) Reserve(key engine.MediaSessionKey, _ signaling.CallDirection) engine.VoipMediaSession {
 	session := engine.NewResidentMediaSession()
 	b.mu.Lock()
@@ -147,14 +141,18 @@ func (b *MediaBackend) Open(ctx context.Context, spec engine.MediaSessionSpec, o
 		}
 		return engine.NewMediaSetupError(engine.MediaSetupBackend, err.Error())
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, RelayDialCeiling)
+	dialCtx, cancel := context.WithTimeout(ctx, client.dialCeiling)
 	relayTransport, relayEvents, err := factory.Connect(dialCtx)
 	timedOut := dialCtx.Err() != nil && ctx.Err() == nil
 	cancel()
 	if err != nil {
 		if timedOut {
-			return engine.NewMediaSetupError(engine.MediaSetupConnect, fmt.Sprintf("the relay transport did not connect within %s", RelayDialCeiling))
+			return engine.NewMediaSetupError(engine.MediaSetupConnect, fmt.Sprintf("the relay transport did not connect within %s", client.dialCeiling))
 		}
+		return engine.NewMediaSetupError(engine.MediaSetupConnect, err.Error())
+	}
+	if err := ctx.Err(); err != nil {
+		relayTransport.Disconnect(context.Background())
 		return engine.NewMediaSetupError(engine.MediaSetupConnect, err.Error())
 	}
 	cell := resident.InstallFreshStatsCell()

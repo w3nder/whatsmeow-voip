@@ -124,17 +124,43 @@ func TestUnrelatedMutationIsNotClaimed(t *testing.T) {
 	}
 }
 
-func TestMissingTimestampUsesTheClock(t *testing.T) {
+func TestMissingTimestampIsTheUnixEpoch(t *testing.T) {
 	mutation := callLogMutation(callLogFullIndex(), &waSyncAction.CallLogRecord{})
 	mutation.Action.Timestamp = nil
-	fixed := time.UnixMilli(42)
 	var got *CallLogSync
-	DispatchCallLogMutationWithClock(func() time.Time { return fixed }, mutation, false, callLogIsOwn, func(evt *CallLogSync) { got = evt })
-	if got == nil || !got.Timestamp.Equal(fixed) {
+	DispatchCallLogMutationWithClock(func() time.Time { return time.UnixMilli(42) }, mutation, false, callLogIsOwn, func(evt *CallLogSync) { got = evt })
+	if got == nil || !got.Timestamp.Equal(time.UnixMilli(0)) {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestOutOfRangeTimestampUsesTheClock(t *testing.T) {
+	fixed := time.UnixMilli(42)
+	for _, ms := range []int64{timestampMaxMillis + 1, timestampMinMillis - 1} {
+		mutation := callLogMutation(callLogFullIndex(), &waSyncAction.CallLogRecord{})
+		mutation.Action.Timestamp = ptrOf(ms)
+		var got *CallLogSync
+		DispatchCallLogMutationWithClock(func() time.Time { return fixed }, mutation, false, callLogIsOwn, func(evt *CallLogSync) { got = evt })
+		if got == nil || !got.Timestamp.Equal(fixed) {
+			t.Fatalf("ms %d: got %+v", ms, got)
+		}
 	}
 }
 
 func ptrOf[T any](v T) *T {
 	return &v
+}
+
+func TestCallCreatorJIDParsingFollowsTheKnownServers(t *testing.T) {
+	if _, ok := parseCallCreatorJID([]string{"call_log", "15550001111@example.com"}); ok {
+		t.Fatal("an unknown server is not a call creator")
+	}
+	jid, ok := parseCallCreatorJID([]string{"call_log", "15550001111@c.us"})
+	if !ok || jid.Server != types.DefaultUserServer || jid.User != "15550001111" {
+		t.Fatalf("c.us collapses into the phone namespace: %v %v", jid, ok)
+	}
+	jid, ok = parseCallCreatorJID([]string{"call_log", "100000000000001:3@lid"})
+	if !ok || jid.Server != types.HiddenUserServer || jid.Device != 3 {
+		t.Fatalf("lid device = %v %v", jid, ok)
+	}
 }

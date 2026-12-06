@@ -69,7 +69,7 @@ func (c *Client) handleParsedCall(ctx context.Context, nr *waBinary.Node, call *
 	}
 	if update, ok := call.Action.(signaling.GroupUpdateAction); ok && update.Update != nil && update.Update.RekeyRequested {
 		*cancelled = true
-		if err := c.sendAckFor(ctx, nr); err != nil {
+		if err := c.host.SendAck(ctx, nr); err != nil {
 			vlog().Warn("call: failed to acknowledge group update before epoch fanout", "error", err)
 		}
 	}
@@ -167,8 +167,14 @@ func (c *Client) handleParsedCall(ctx context.Context, nr *waBinary.Node, call *
 		if err := SendOfferReceipt(ctx, c.host, call); err != nil {
 			vlog().Warn("call: failed to send offer ack receipt", "error", err)
 		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	c.learnOfferIdentity(ctx, call)
+	if ctx.Err() != nil {
+		return
+	}
 	if !ApplyAnswer(ctx, c.host, call, nr, authorization.Answer, authorization.Alias) {
 		return
 	}
@@ -314,7 +320,6 @@ func (c *Client) handleParsedCall(ctx context.Context, nr *waBinary.Node, call *
 func (c *Client) handleVideoState(ctx context.Context, nr *waBinary.Node, call *signaling.IncomingCall, video signaling.VideoStateAction, cancelled *bool, buffered []signaling.IncomingCall) (dispatch bool, proceed bool) {
 	id := callID(call)
 	registry := c.CallRegistry()
-	state := c.DirectState()
 	generation, lock, ok := registry.CurrentVideoTransition(id)
 	if !ok {
 		vlog().Warn("call: video state has no active call; leaving the transition unacknowledged")
@@ -340,9 +345,9 @@ func (c *Client) handleVideoState(ctx context.Context, nr *waBinary.Node, call *
 		}
 		groupSender = &sender
 	}
-	var permit *CallEventPermit
+	var permit *engine.CallEventPermit
 	if groupSender == nil && registry.IsCurrent(id, generation) {
-		if reserved, ok := state.ReserveCallEvent(id); ok {
+		if reserved, ok := registry.ReserveCallEvent(id); ok {
 			if reserved.Generation() == generation {
 				permit = reserved
 			} else {
@@ -400,24 +405,24 @@ func (c *Client) handleVideoState(ctx context.Context, nr *waBinary.Node, call *
 		return false, false
 	}
 	transitionCurrent := acked && registry.IsCurrent(id, generation)
-	transition := PeerVideoTransition{Kind: PeerVideoIgnored}
+	transition := engine.PeerVideoIgnoredTransition()
 	switch video.State {
 	case signaling.VideoUpgradeReject, signaling.VideoUpgradeRejectByTimeout, signaling.VideoUpgradeCancel,
 		signaling.VideoUpgradeCancelByTimeout, signaling.VideoDisabled, signaling.VideoError:
-		transition = state.ApplyPeerVideoState(id, generation, video.State)
+		transition = registry.ApplyPeerVideoState(id, generation, video.State)
 	default:
 		if transitionCurrent {
-			transition = state.ApplyPeerVideoState(id, generation, video.State)
+			transition = registry.ApplyPeerVideoState(id, generation, video.State)
 		}
 	}
 	var upgradeToken *engine.MediaVideoUpgradeToken
 	switch transition.Kind {
-	case PeerVideoIgnored:
+	case engine.PeerVideoIgnored:
 		transitionCurrent = false
-	case PeerVideoUpgradeRequested:
+	case engine.PeerVideoUpgradeRequested:
 		token := transition.Token
 		upgradeToken = &token
-	case PeerVideoApplied:
+	case engine.PeerVideoApplied:
 		if transition.TeardownLocal && !registry.RunVideoTeardown(id, generation) {
 			registry.SendVideoCtl(id, generation, engine.SimpleVideoControl(engine.VideoControlDisable))
 		}
@@ -460,7 +465,7 @@ func (c *Client) handleVideoState(ctx context.Context, nr *waBinary.Node, call *
 				if !registry.RunVideoTeardown(id, generation) {
 					registry.SendVideoCtl(id, generation, engine.SimpleVideoControl(engine.VideoControlDisable))
 				}
-				state.ResetVideo(id, generation)
+				registry.ResetVideo(id, generation)
 			}
 		}
 		if transition.EnablePlane && transitionCurrent {
@@ -637,7 +642,7 @@ func committedSnapshot(registry *engine.CallRegistry, id string, generation uint
 
 func (c *Client) fanoutRequestedEpoch(ctx context.Context, update, roster *signaling.GroupCallUpdate, generation uint64) {
 	registry := c.CallRegistry()
-	fanout, err := c.FanoutGroupEpoch(ctx, roster)
+	fanout, err := c.fanoutGroupEpoch(ctx, roster)
 	if err != nil {
 		vlog().Warn("call: failed to distribute requested group epoch", "call_id", update.CallID, "error", err)
 		registry.SendCallEventIfCurrent(update.CallID, generation, engine.GroupRekeyFailedEvent{})

@@ -91,3 +91,42 @@ func TestInstallCallHookRefusesANilClient(t *testing.T) {
 		t.Fatalf("install before connect: %v", err)
 	}
 }
+
+func TestAckReleaseRacingDeliveryNeverPanicsOrLeaksTheID(t *testing.T) {
+	wa, host := newWhatsmeowTestHost()
+	internals := wa.DangerousInternals()
+	for i := 0; i < 500; i++ {
+		id := "DIRECT-RACE"
+		waiting, err := host.WatchAck(id)
+		if err != nil {
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+		done := make(chan struct{})
+		go func() {
+			internals.ReceiveResponse(context.Background(), &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"id": id, "class": "call"}})
+			close(done)
+		}()
+		waiting.Release()
+		<-done
+	}
+	waiting, err := host.WatchAck("DIRECT-LATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting.Release()
+	if !internals.ReceiveResponse(context.Background(), &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"id": "DIRECT-LATE"}}) {
+		t.Fatal("a late ack for a released waiter is absorbed by its abandoned buffered channel")
+	}
+	again, err := host.WatchAck("DIRECT-LATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !internals.ReceiveResponse(context.Background(), &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"id": "DIRECT-LATE"}}) {
+		t.Fatal("re-registration must correlate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if node, err := again.Wait(ctx); err != nil || node.Attrs["id"] != "DIRECT-LATE" {
+		t.Fatalf("node %v err %v", node, err)
+	}
+}

@@ -111,6 +111,7 @@ func (v *videoShared) takeReceivers() videoReceivers {
 		return *taken
 	}
 	_, ctlRx := engine.NewVideoControlChannel()
+	ctlRx.Close()
 	in := engine.NewBoundedMailbox[[]byte](1)
 	in.Close()
 	timedIn := engine.NewBoundedMailbox[engine.VideoInput](1)

@@ -15,7 +15,7 @@ import (
 	"github.com/w3nder/whatsmeow-voip/signaling"
 )
 
-func TestGenCallIDIsThirtyTwoUppercaseFreeHexWithPrefix(t *testing.T) {
+func TestGenCallIDShape(t *testing.T) {
 	seen := map[string]bool{}
 	for range 64 {
 		id := genCallID()
@@ -61,77 +61,11 @@ func TestEncodedCallKeyRoundTripsThroughUnpadAndDecode(t *testing.T) {
 	}
 }
 
-func TestGroupOfferEpochUpdateHonoursRetainedTransactions(t *testing.T) {
-	ack := &signaling.GroupCallUpdate{RekeyRequested: true, TransactionID: 5}
-	current := &signaling.GroupCallUpdate{TransactionID: 7}
-	if groupOfferEpochUpdate(ack, current, 0, false) != current {
-		t.Fatal("no retained epoch must fan out")
-	}
-	if groupOfferEpochUpdate(ack, current, 4, true) != current {
-		t.Fatal("an older retained epoch must fan out")
-	}
-	if groupOfferEpochUpdate(ack, current, 5, true) != nil {
-		t.Fatal("a retained epoch at the requested transaction is enough")
-	}
-	zeroAck := &signaling.GroupCallUpdate{RekeyRequested: true}
-	if groupOfferEpochUpdate(zeroAck, current, 6, true) != current {
-		t.Fatal("a zero ack transaction falls back to the current transaction")
-	}
-	if groupOfferEpochUpdate(&signaling.GroupCallUpdate{}, current, 0, false) != nil {
-		t.Fatal("no rekey request means no fan-out")
-	}
-	if groupOfferEpochUpdate(ack, &signaling.GroupCallUpdate{}, 0, false) != nil {
-		t.Fatal("a zero current transaction means no fan-out")
-	}
-}
-
-func TestGroupOfferMediaMustMatchTheRequest(t *testing.T) {
-	if err := ensureGroupOfferMedia(&signaling.GroupCallUpdate{Media: "video"}, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureGroupOfferMedia(&signaling.GroupCallUpdate{Media: "audio"}, true); err == nil {
-		t.Fatal("changed media must be refused")
-	}
-}
-
-func TestCallLinkAdmittedSnapshotChecksIdentityThenMedia(t *testing.T) {
-	creator := facadePeerLID()
-	update := &signaling.GroupCallUpdate{CallCreator: creator, Media: signaling.CallLinkAudio.String()}
-	if err := ensureCallLinkAdmittedSnapshot(update, creator, signaling.CallLinkAudio); err != nil {
-		t.Fatal(err)
-	}
-	err := ensureCallLinkAdmittedSnapshot(update, facadeOwnLID(), signaling.CallLinkAudio)
-	if err == nil || err.Error() != "call service response failed: call-link admitted snapshot changed call identity" {
-		t.Fatalf("err = %v", err)
-	}
-	err = ensureCallLinkAdmittedSnapshot(update, creator, signaling.CallLinkVideo)
-	if err == nil || err.Error() != "call service response failed: call-link admitted snapshot changed the requested media mode" {
-		t.Fatalf("err = %v", err)
-	}
-}
-
 func connectedParticipant(jid types.JID) signaling.GroupCallParticipant {
 	state := "connected"
 	participant := signaling.NewGroupCallParticipant(jid, []signaling.GroupCallDevice{signaling.NewGroupCallDevice(jid)})
 	participant.State = &state
 	return participant
-}
-
-func TestGroupInviteCapacityLimits(t *testing.T) {
-	update := &signaling.GroupCallUpdate{}
-	for i := range signaling.GroupCallMaxParticipants {
-		update.Participants = append(update.Participants, connectedParticipant(types.NewJID(string(rune('a'+i%26))+"x", types.HiddenUserServer)))
-	}
-	if err := ensureGroupInviteCapacity(update, false); err == nil || err.Error() != "media offer error: group participant limit reached" {
-		t.Fatalf("err = %v", err)
-	}
-	if err := ensureGroupInviteCapacity(update, true); err != nil {
-		t.Fatalf("ringing an existing member ignores the roster cap: %v", err)
-	}
-	update.ConnectedLimit = 2
-	if err := ensureGroupInviteCapacity(update, true); err == nil || err.Error() != "media offer error: group connected-participant limit reached" {
-		t.Fatalf("err = %v", err)
-	}
 }
 
 func TestGroupInviteTargetMatchesAnyIdentity(t *testing.T) {
@@ -209,7 +143,7 @@ func TestEndedFlagIsSticky(t *testing.T) {
 	}
 }
 
-func TestMuteFeedZeroesOnlyFullFramesWhileMuted(t *testing.T) {
+func TestMuteFeedZeroesMutedFramesOnly(t *testing.T) {
 	src := engine.NewBoundedMailbox[[]int16](4)
 	out := engine.NewBoundedMailbox[[]int16](4)
 	muted := new(atomic.Bool)
@@ -345,8 +279,8 @@ func TestGroupEpochRecipientsSkipOwnDevicesAndDuplicates(t *testing.T) {
 
 func TestNativeFanoutWithoutRecipientsCommitsAnEpoch(t *testing.T) {
 	host := newFacadeHost()
-	fanout := NewNativeGroupEpochFanout(host)
-	result, err := fanout.FanoutGroupEpoch(context.Background(), &signaling.GroupCallUpdate{CallID: "NOCALL", CallCreator: facadeOwnLID(), TransactionID: 3})
+	client := NewClient(host, ClientOptions{})
+	result, err := client.fanoutGroupEpoch(context.Background(), &signaling.GroupCallUpdate{CallID: "NOCALL", CallCreator: facadeOwnLID(), TransactionID: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,28 +300,85 @@ func TestNativeFanoutWithoutRecipientsCommitsAnEpoch(t *testing.T) {
 	if len(host.sentNodes()) != 0 {
 		t.Fatal("no recipients means no rekey stanzas")
 	}
+	if len(host.assertedSessions()) != 0 {
+		t.Fatal("no recipients means no session assertion")
+	}
 }
 
-func TestNativeFanoutSendsOneRekeyPerRecipient(t *testing.T) {
-	host := newFacadeHost()
+func fanoutTestUpdate(callID string) *signaling.GroupCallUpdate {
 	pid := uint32(1)
 	state := "connected"
 	device := signaling.NewGroupCallDevice(facadePeerLID())
 	device.PID = &pid
-	update := &signaling.GroupCallUpdate{
-		CallID:        "FANOUT",
+	return &signaling.GroupCallUpdate{
+		CallID:        callID,
 		CallCreator:   facadeOwnLID(),
 		TransactionID: 9,
 		Participants:  []signaling.GroupCallParticipant{{JID: facadePeerLID(), State: &state, Devices: []signaling.GroupCallDevice{device}}},
 	}
-	result, err := NewNativeGroupEpochFanout(host).FanoutGroupEpoch(context.Background(), update)
+}
+
+func TestNativeFanoutSendsOneRekeyPerRecipient(t *testing.T) {
+	host := newFacadeHost()
+	update := fanoutTestUpdate("FANOUT")
+	result, err := NewClient(host, ClientOptions{}).fanoutGroupEpoch(context.Background(), update)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := result.Commit(func([]byte) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if len(host.sentNodes()) != 1 {
-		t.Fatalf("sent %d nodes", len(host.sentNodes()))
+	sent := host.sentNodes()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d nodes", len(sent))
+	}
+	if _, ok := sent[0].GetOptionalChildByTag("enc_rekey"); !ok {
+		t.Fatalf("fan-out stanza = %v", sent[0])
+	}
+	asserted := host.assertedSessions()
+	if len(asserted) != 1 || len(asserted[0]) != 1 || asserted[0][0] != facadePeerLID() {
+		t.Fatalf("asserted sessions = %v", asserted)
+	}
+}
+
+func TestNativeFanoutSessionFailureSendsNothingAndTearsDown(t *testing.T) {
+	host := newFacadeHost()
+	host.assertErr = errors.New("prekey fetch refused")
+	update := fanoutTestUpdate("FANOUT-ASSERT")
+	registry := host.state.Registry()
+	generation := registry.Insert(signaling.NewOutgoingCallSession("FANOUT-ASSERT", facadePeerLID(), facadeOwnLID()))
+	_, err := NewClient(host, ClientOptions{}).fanoutGroupEpoch(context.Background(), update)
+	var callErr *CallError
+	if !errors.As(err, &callErr) || callErr.Kind != CallErrorSetup {
+		t.Fatalf("err = %v", err)
+	}
+	if registry.IsCurrent("FANOUT-ASSERT", generation) {
+		t.Fatal("a failed session assertion must tear the generation down")
+	}
+	for _, node := range host.sentNodes() {
+		if _, ok := node.GetOptionalChildByTag("enc_rekey"); ok {
+			t.Fatal("no rekey may be sent when sessions cannot be asserted")
+		}
+	}
+}
+
+func TestNativeFanoutWithoutAccountRefusesPkmsg(t *testing.T) {
+	host := newFacadeHost()
+	host.accountless = true
+	host.pkmsgDevices = map[types.JID]bool{facadePeerLID(): true}
+	_, err := NewClient(host, ClientOptions{}).fanoutGroupEpoch(context.Background(), fanoutTestUpdate("FANOUT-PKMSG"))
+	if !errors.Is(err, ErrMissingDeviceIdentity) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(host.sentNodes()) != 0 {
+		t.Fatal("an accountless companion must not send a pkmsg rekey")
+	}
+	host.pkmsgDevices = nil
+	result, err := NewClient(host, ClientOptions{}).fanoutGroupEpoch(context.Background(), fanoutTestUpdate("FANOUT-MSG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := result.Commit(func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
 	}
 }

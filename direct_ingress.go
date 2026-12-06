@@ -210,7 +210,7 @@ func AuthorizeAnswer(ctx context.Context, host DirectCallHost, call *signaling.I
 					((observed.Server == types.DefaultUserServer && session.PeerJID.Server == types.HiddenUserServer) ||
 						(observed.Server == types.HiddenUserServer && session.PeerJID.Server == types.DefaultUserServer)) {
 					bit := announcedMLowBit(actionCapability(node))
-					host.CallState().NotePeerCapability(id, generation, observed, bit)
+					HostRegistry(host).NotePeerCapability(id, generation, observed, bit)
 				}
 				return AnswerAuthorization{Kind: AnswerIgnore}
 			}
@@ -256,10 +256,9 @@ func actionAudio(action signaling.CallAction) ([]signaling.CallAudioCodec, bool)
 }
 
 func ApplyAnswer(ctx context.Context, host DirectCallHost, call *signaling.IncomingCall, nr *waBinary.Node, directAccept *AuthorizedAnswer, directAcceptAlias *types.JID) bool {
-	state := host.CallState()
 	registry := HostRegistry(host)
 	id := callID(call)
-	epoch := state.Epoch()
+	epoch := host.CallState().Epoch()
 	initialGeneration, hasInitial := registry.GenerationOf(id)
 	current := func() bool {
 		return operationCurrent(host, id, epoch, initialGeneration, hasInitial)
@@ -336,7 +335,7 @@ func ApplyAnswer(ctx context.Context, host DirectCallHost, call *signaling.Incom
 			if !current() {
 				return false
 			}
-			state.NotePeerCapability(id, generation, capabilitySender, peerMLowBit)
+			registry.NotePeerCapability(id, generation, capabilitySender, peerMLowBit)
 			var device *signaling.GroupCallDevice
 			if capability != nil {
 				if bytes, ok := contentBytes(capability); ok && len(bytes) > 0 {
@@ -358,7 +357,7 @@ func ApplyAnswer(ctx context.Context, host DirectCallHost, call *signaling.Incom
 			if isAccept {
 				acceptingDeviceCapability = device
 			} else if device != nil {
-				state.SetGroupInvitePeerDevice(id, generation, *device)
+				registry.SetGroupInvitePeerDevice(id, generation, *device)
 			}
 		}
 	}
@@ -367,16 +366,16 @@ func ApplyAnswer(ctx context.Context, host DirectCallHost, call *signaling.Incom
 		if directAccept == nil {
 			registry.SetAnsweringDevice(id, sender)
 		}
-		resolvedBit := state.ResolvePeerCapability(id, sender, peerMLowBit)
+		resolvedBit := registry.ResolvePeerCapability(id, sender, peerMLowBit)
 		if resolvedBit == signaling.CapabilityUnknown && directAcceptAlias != nil {
-			resolvedBit = state.ResolvePeerCapability(id, *directAcceptAlias, signaling.CapabilityUnknown)
+			resolvedBit = registry.ResolvePeerCapability(id, *directAcceptAlias, signaling.CapabilityUnknown)
 		}
 		answer := engine.PeerAnswer{AnsweringLID: sender.String()}
-		if codec, ok := state.PeerSelectedAudioCodec(id, resolvedBit); ok {
+		if codec, ok := registry.PeerSelectedAudioCodec(id, resolvedBit); ok {
 			answer.AudioCodec = &codec
 		}
 		if directAccept != nil {
-			if !state.AcceptDirectIfCurrent(ctx, id, directAccept.Generation, directAccept.Creator, directAccept.Sender, answer) {
+			if !registry.AcceptDirectIfCurrent(ctx, id, directAccept.Generation, directAccept.Creator, directAccept.Sender, answer) {
 				return false
 			}
 			if !current() {
@@ -384,13 +383,13 @@ func ApplyAnswer(ctx context.Context, host DirectCallHost, call *signaling.Incom
 			}
 			callerTransport = &[2]types.JID{sender, directAccept.Creator}
 		} else {
-			state.SendRekey(id, answer)
+			registry.SendRekey(id, answer)
 		}
 		if generation, ok := answerGeneration(); ok {
 			if acceptingDeviceCapability != nil {
-				state.SelectGroupInvitePeerDevice(id, generation, acceptingDeviceCapability)
+				registry.SelectGroupInvitePeerDevice(id, generation, acceptingDeviceCapability)
 			} else {
-				state.SelectGroupInvitePeerWithoutCapability(id, generation, sender)
+				registry.SelectGroupInvitePeerWithoutCapability(id, generation, sender)
 			}
 		}
 		if call.VideoOrientation != nil {
@@ -487,7 +486,7 @@ func dismissOutgoingSiblings(ctx context.Context, host DirectCallHost, call *sig
 	answerer := RoutedCallSender(call)
 	others := make([]types.JID, 0, len(devices))
 	for _, device := range devices {
-		if !deviceEq(device, answerer) {
+		if !sameDeviceIdentity(device, answerer) {
 			others = append(others, device)
 		}
 	}
@@ -544,7 +543,7 @@ func announceOrientationOnAccept(ctx context.Context, host DirectCallHost, id st
 	if orientation == 0 {
 		return
 	}
-	self, _, ok := host.CallState().VideoStates(id, generation)
+	self, _, ok := registry.VideoStates(id, generation)
 	if !ok || self != signaling.VideoEnabled {
 		return
 	}

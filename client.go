@@ -2,16 +2,12 @@ package voip
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	waBinary "go.mau.fi/whatsmeow/binary"
-
 	"github.com/w3nder/whatsmeow-voip/engine"
 	"github.com/w3nder/whatsmeow-voip/relay"
-	"github.com/w3nder/whatsmeow-voip/signaling"
 	"github.com/w3nder/whatsmeow-voip/transport"
 )
 
@@ -25,52 +21,41 @@ const (
 	MaxPendingCallLinkSaturationFingerprints   = 32
 )
 
-type GroupEpochFanout interface {
-	Generation() (uint64, bool)
-	Commit(apply func(epoch []byte) error) error
-}
-
-type GroupEpochFanouter interface {
-	FanoutGroupEpoch(ctx context.Context, update *signaling.GroupCallUpdate) (GroupEpochFanout, error)
-}
-
 type ClientOptions struct {
-	Dispatch func(evt any)
-	SendAck  func(ctx context.Context, node *waBinary.Node) error
-	Fanout   GroupEpochFanouter
-	Now      func() time.Time
+	Now func() time.Time
 }
 
 type Client struct {
-	host              DirectCallHost
-	dispatch          func(evt any)
-	sendAck           func(ctx context.Context, node *waBinary.Node) error
-	fanoutMu          sync.RWMutex
-	fanout            GroupEpochFanouter
-	now               func() time.Time
-	pendingCallOffers *PendingOffers
-	callLinkMu        sync.Mutex
-	callLinks         pendingCallLinkJoins
-	callLinkJoinLane  *engine.TransitionLock
-	relayMu           sync.Mutex
-	relayProvider     relay.TransportProvider
-	relayDialer       transport.DatagramDialer
-	serviceTimeout    time.Duration
-	heartbeatInterval time.Duration
-	tasks             sync.WaitGroup
+	host                NativeCallHost
+	now                 func() time.Time
+	pendingCallOffers   *PendingOffers
+	callLinkMu          sync.Mutex
+	callLinks           pendingCallLinkJoins
+	callLinkJoinLane    *engine.TransitionLock
+	relayMu             sync.Mutex
+	relayProvider       relay.TransportProvider
+	relayDialer         transport.DatagramDialer
+	serviceTimeout      time.Duration
+	heartbeatInterval   time.Duration
+	providerTimeout     time.Duration
+	dialCeiling         time.Duration
+	relayAckTimeout     time.Duration
+	videoUpgradeTimeout time.Duration
+	tasks               sync.WaitGroup
 }
 
-func NewClient(host DirectCallHost, opts ClientOptions) *Client {
+func NewClient(host NativeCallHost, opts ClientOptions) *Client {
 	c := &Client{
-		host:              host,
-		dispatch:          opts.Dispatch,
-		sendAck:           opts.SendAck,
-		fanout:            opts.Fanout,
-		now:               opts.Now,
-		pendingCallOffers: NewPendingOffers(),
-		callLinkJoinLane:  engine.NewTransitionLock(),
-		serviceTimeout:    CallServiceRequestTimeout,
-		heartbeatInterval: WaitingRoomHeartbeatInterval,
+		host:                host,
+		now:                 opts.Now,
+		pendingCallOffers:   NewPendingOffers(),
+		callLinkJoinLane:    engine.NewTransitionLock(),
+		serviceTimeout:      CallServiceRequestTimeout,
+		heartbeatInterval:   WaitingRoomHeartbeatInterval,
+		providerTimeout:     RelayProviderTimeout,
+		dialCeiling:         RelayDialCeiling,
+		relayAckTimeout:     OfferAckRelayTimeout,
+		videoUpgradeTimeout: VideoUpgradeTimeout,
 	}
 	if c.now == nil {
 		c.now = time.Now
@@ -79,7 +64,7 @@ func NewClient(host DirectCallHost, opts ClientOptions) *Client {
 	return c
 }
 
-func (c *Client) Host() DirectCallHost {
+func (c *Client) Host() NativeCallHost {
 	return c.host
 }
 
@@ -95,37 +80,8 @@ func (c *Client) PendingCallOffers() *PendingOffers {
 	return c.pendingCallOffers
 }
 
-func (c *Client) SetFanout(fanout GroupEpochFanouter) {
-	c.fanoutMu.Lock()
-	c.fanout = fanout
-	c.fanoutMu.Unlock()
-}
-
-func (c *Client) SetDispatch(dispatch func(evt any)) {
-	c.dispatch = dispatch
-}
-
 func (c *Client) dispatchEvent(evt any) {
-	if c.dispatch != nil {
-		c.dispatch(evt)
-	}
-}
-
-func (c *Client) sendAckFor(ctx context.Context, node *waBinary.Node) error {
-	if c.sendAck == nil {
-		return errors.New("voip: no generic ack sender installed")
-	}
-	return c.sendAck(ctx, node)
-}
-
-func (c *Client) FanoutGroupEpoch(ctx context.Context, update *signaling.GroupCallUpdate) (GroupEpochFanout, error) {
-	c.fanoutMu.RLock()
-	fanout := c.fanout
-	c.fanoutMu.RUnlock()
-	if fanout == nil {
-		return nil, MediaError("group epoch fan-out is unavailable")
-	}
-	return fanout.FanoutGroupEpoch(ctx, update)
+	c.host.DispatchEvent(evt)
 }
 
 func (c *Client) AnswerTransitionLock(callID string) *engine.TransitionLock {
@@ -173,7 +129,7 @@ func (c *Client) RelayTransportFactory(ctx context.Context, params *relay.Endpoi
 			factory relay.TransportFactory
 			err     error
 		}
-		timeoutCtx, cancel := context.WithTimeout(ctx, RelayProviderTimeout)
+		timeoutCtx, cancel := context.WithTimeout(ctx, c.providerTimeout)
 		defer cancel()
 		result := make(chan built, 1)
 		go func() {
@@ -187,7 +143,7 @@ func (c *Client) RelayTransportFactory(ctx context.Context, params *relay.Endpoi
 			}
 			return r.factory, nil
 		case <-timeoutCtx.Done():
-			return nil, SetupError(fmt.Sprintf("the installed relay transport provider did not answer for %s within %s", addr, RelayProviderTimeout))
+			return nil, SetupError(fmt.Sprintf("the installed relay transport provider did not answer for %s within %s", addr, c.providerTimeout))
 		}
 	}
 	factory := transport.NewRelayMediaChannelFactory(addr)

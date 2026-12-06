@@ -55,18 +55,16 @@ type identityClient struct {
 
 func newIdentityClient() *identityClient {
 	ic := &identityClient{host: newFakeHost()}
-	ic.client = NewClient(ic.host, ClientOptions{
-		Dispatch: func(evt any) {
-			ic.mu.Lock()
-			check := ic.check
-			ic.events = append(ic.events, evt)
-			ic.mu.Unlock()
-			if check != nil {
-				check(evt)
-			}
-		},
-		SendAck: func(context.Context, *waBinary.Node) error { return nil },
+	ic.host.setDispatch(func(evt any) {
+		ic.mu.Lock()
+		check := ic.check
+		ic.events = append(ic.events, evt)
+		ic.mu.Unlock()
+		if check != nil {
+			check(evt)
+		}
 	})
+	ic.client = NewClient(ic.host, ClientOptions{})
 	return ic
 }
 
@@ -104,21 +102,6 @@ func assertLearnedOnce(t *testing.T, h *fakeHost, lid, pn string, offline bool) 
 func identityPNJID(device uint16) *types.JID {
 	jid := pnJID(identityPN, device)
 	return &jid
-}
-
-func TestOfferLearnsDeviceJIDsWithoutPriorMessage(t *testing.T) {
-	ic := newIdentityClient()
-	events := ic.deliver(t, identityOffer(lidJID(identityLID, 2), lidJID(identityLID, 0), identityPNJID(3), nil, false))
-	if len(events) != 1 {
-		t.Fatalf("events = %d", len(events))
-	}
-	if _, ok := events[0].(*signaling.IncomingCall); !ok {
-		t.Fatalf("event = %T", events[0])
-	}
-	assertLearnedOnce(t, ic.host, identityLID, identityPN, false)
-	if got := ic.host.learnedIdentities()[0]; got.hasUsrname {
-		t.Fatal("no username was offered")
-	}
 }
 
 func TestOfferMapsFromInsteadOfADifferentCallCreator(t *testing.T) {

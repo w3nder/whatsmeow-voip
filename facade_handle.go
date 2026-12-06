@@ -2,6 +2,7 @@ package voip
 
 import (
 	"context"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,17 @@ func (e *CallEvents) Recv(ctx context.Context) (engine.MediaEvent, error) {
 
 func (e *CallEvents) TryRecv() (engine.MediaEvent, error) {
 	return e.mailbox.TryRecv()
+}
+
+func (e *CallEvents) All(ctx context.Context) iter.Seq[engine.MediaEvent] {
+	return func(yield func(engine.MediaEvent) bool) {
+		for {
+			event, err := e.mailbox.Recv(ctx)
+			if err != nil || !yield(event) {
+				return
+			}
+		}
+	}
 }
 
 type CallHandle struct {
@@ -127,7 +139,7 @@ func (h *CallHandle) GroupState() *signaling.GroupCallState {
 }
 
 func (h *CallHandle) IsVideo() bool {
-	if self, peer, ok := h.state.VideoStates(h.callID, h.generation); ok && (self == signaling.VideoEnabled || peer == signaling.VideoEnabled) {
+	if self, peer, ok := h.registry.VideoStates(h.callID, h.generation); ok && (self == signaling.VideoEnabled || peer == signaling.VideoEnabled) {
 		return true
 	}
 	session, ok := h.registry.SnapshotIfCurrent(h.callID, h.generation)
@@ -156,11 +168,7 @@ func (h *CallHandle) nativeHost() (NativeCallHost, error) {
 	if h.client == nil {
 		return nil, MediaError("operation requires native group/video call control")
 	}
-	native, ok := h.host.(NativeCallHost)
-	if !ok {
-		return nil, MediaError("operation requires native group/video call control")
-	}
-	return native, nil
+	return h.client.host, nil
 }
 
 func ensureGroupInviteCapacity(snapshot *signaling.GroupCallUpdate, existingOnly bool) error {
@@ -493,7 +501,7 @@ func (h *CallHandle) localVideoOrientation() uint8 {
 }
 
 func (h *CallHandle) VideoStates() (signaling.VideoState, signaling.VideoState, bool) {
-	return h.state.VideoStates(h.callID, h.generation)
+	return h.registry.VideoStates(h.callID, h.generation)
 }
 
 func (h *CallHandle) videoStateNode(to types.JID, state signaling.VideoState, dec string, withOrientation bool) *signaling.VideoStateParams {
@@ -541,7 +549,7 @@ func (h *CallHandle) SetVideoOrientation(ctx context.Context, orientation uint8)
 	if !h.registry.SetLocalVideoOrientation(h.callID, h.generation, orientation) {
 		return errCallNoLongerActive
 	}
-	self, _, ok := h.state.VideoStates(h.callID, h.generation)
+	self, _, ok := h.registry.VideoStates(h.callID, h.generation)
 	phase, hasPhase := h.registry.PhaseIfCurrent(h.callID, h.generation)
 	if !ok || self != signaling.VideoEnabled || !hasPhase || phase == signaling.CallPhaseRinging {
 		return nil
@@ -619,14 +627,14 @@ func (h *CallHandle) ReRequestVideoUpgrade(ctx context.Context) error {
 	if _, err := h.nativeClient(); err != nil {
 		return err
 	}
-	previous, epoch, ok := h.state.ReRequestLocalVideo(h.callID, h.generation)
+	previous, epoch, ok := h.registry.ReRequestLocalVideo(h.callID, h.generation)
 	if !ok {
 		return h.unanswerableUpgradeRefusal("no outstanding video upgrade to re-request")
 	}
 	node := signaling.BuildVideoState(h.videoStateNode(h.PeerJID(), signaling.VideoUpgradeRequestV2, VideoDecRequest, true))
 	h.spawnVideoUpgradeTimeout(epoch)
 	if err := h.host.SendNode(ctx, node); err != nil {
-		h.state.RollbackReRequest(h.callID, h.generation, previous, epoch)
+		h.registry.RollbackReRequest(h.callID, h.generation, previous, epoch)
 		return asCallError(err)
 	}
 	return nil
@@ -645,7 +653,7 @@ func (h *CallHandle) StopVideo(ctx context.Context) error {
 		return err
 	}
 	h.stopLocalSource()
-	h.state.StopLocalVideo(h.callID, h.generation)
+	h.registry.StopLocalVideo(h.callID, h.generation)
 	if _, err := h.nativeClient(); err != nil {
 		return err
 	}
@@ -681,27 +689,27 @@ func (h *CallHandle) ResumeVideo(ctx context.Context, source engine.VideoSource,
 	if err := h.ensureCurrent(); err != nil {
 		return err
 	}
-	previous, ok := h.state.ResumeLocalVideo(h.callID, h.generation)
+	previous, ok := h.registry.ResumeLocalVideo(h.callID, h.generation)
 	if !ok {
 		return h.unresumableVideoRefusal()
 	}
 	h.video.attachEndpoints(source, sink, h.ended)
 	if !h.registry.SetVideoTeardown(h.callID, h.generation, videoTeardownHook(h.video)) {
 		h.video.detachEndpoints()
-		h.state.RestoreSelfVideoState(h.callID, h.generation, previous)
+		h.registry.RestoreSelfVideoState(h.callID, h.generation, previous)
 		return errCallNoLongerActive
 	}
 	h.video.sendControl(engine.SimpleVideoControl(engine.VideoControlEnable))
 	if err := h.sendVideoState(ctx, signaling.VideoEnabled, VideoDecRequest, true); err != nil {
 		h.releaseLocalVideo()
-		h.state.RestoreSelfVideoState(h.callID, h.generation, previous)
+		h.registry.RestoreSelfVideoState(h.callID, h.generation, previous)
 		return err
 	}
 	return nil
 }
 
 func (h *CallHandle) unresumableVideoRefusal() error {
-	self, peer, ok := h.state.VideoStates(h.callID, h.generation)
+	self, peer, ok := h.registry.VideoStates(h.callID, h.generation)
 	switch {
 	case !ok:
 		return errCallNoLongerActive
@@ -764,19 +772,19 @@ func (h *CallHandle) beginVideo(ctx context.Context, source engine.VideoSource, 
 	var requestEpoch uint64
 	hasEpoch := false
 	if !role.accept {
-		epoch, ok := h.state.BeginLocalVideoRequest(h.callID, h.generation)
+		epoch, ok := h.registry.BeginLocalVideoRequest(h.callID, h.generation)
 		if !ok {
 			return h.unanswerableUpgradeRefusal("video transition already in progress")
 		}
 		requestEpoch, hasEpoch = epoch, true
-	} else if role.token.Generation != h.generation || !h.state.PeerVideoRequestIsCurrent(h.callID, role.token) {
+	} else if role.token.Generation != h.generation || !h.registry.PeerVideoRequestIsCurrent(h.callID, role.token) {
 		return ErrVideoUpgradeExpired
 	}
 	h.video.attachEndpoints(source, sink, h.ended)
 	if !h.registry.SetVideoTeardown(h.callID, h.generation, videoTeardownHook(h.video)) {
 		h.video.detachEndpoints()
 		if hasEpoch {
-			h.state.EndLocalVideoRequest(h.callID, h.generation, requestEpoch)
+			h.registry.EndLocalVideoRequest(h.callID, h.generation, requestEpoch)
 		}
 		return errCallNoLongerActive
 	}
@@ -807,9 +815,9 @@ func (h *CallHandle) beginVideo(ctx context.Context, source engine.VideoSource, 
 	if sendErr != nil {
 		h.releaseLocalVideo()
 		if hasEpoch {
-			h.state.EndLocalVideoRequest(h.callID, h.generation, requestEpoch)
+			h.registry.EndLocalVideoRequest(h.callID, h.generation, requestEpoch)
 		} else {
-			h.state.ResetVideo(h.callID, h.generation)
+			h.registry.ResetVideo(h.callID, h.generation)
 		}
 		return sendErr
 	}
@@ -819,16 +827,16 @@ func (h *CallHandle) beginVideo(ctx context.Context, source engine.VideoSource, 
 		h.spawnVideoUpgradeTimeout(requestEpoch)
 		return nil
 	}
-	if !h.state.CompletePeerVideoRequest(h.callID, role.token) {
+	if !h.registry.CompletePeerVideoRequest(h.callID, role.token) {
 		h.releaseLocalVideo()
-		h.state.ResetVideo(h.callID, h.generation)
+		h.registry.ResetVideo(h.callID, h.generation)
 		return ErrVideoUpgradeExpired
 	}
 	return nil
 }
 
 func (h *CallHandle) unanswerableUpgradeRefusal(otherwise string) error {
-	_, peer, ok := h.state.VideoStates(h.callID, h.generation)
+	_, peer, ok := h.registry.VideoStates(h.callID, h.generation)
 	if ok && !peer.IsInactiveForCallMode() {
 		return MediaError("call already has video; use resume_video() to re-add a stopped direction")
 	}
@@ -844,6 +852,7 @@ func (h *CallHandle) spawnVideoUpgradeTimeout(epoch uint64) {
 	generation := h.generation
 	peer := h.PeerJID()
 	callCreator := h.callCreator
+	timeout := h.client.videoUpgradeTimeout
 	announce := func(videoState signaling.VideoState) {
 		node := signaling.BuildVideoState(&signaling.VideoStateParams{
 			CallID:      callID,
@@ -857,7 +866,7 @@ func (h *CallHandle) spawnVideoUpgradeTimeout(epoch uint64) {
 		}
 	}
 	go func() {
-		timer := time.NewTimer(VideoUpgradeTimeout)
+		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		<-timer.C
 		lock, ok := registry.VideoTransitionLock(callID, generation)
@@ -868,12 +877,12 @@ func (h *CallHandle) spawnVideoUpgradeTimeout(epoch uint64) {
 			return
 		}
 		defer lock.Unlock()
-		if state.AbortLocalVideoRequest(callID, generation, epoch) {
+		if registry.AbortLocalVideoRequest(callID, generation, epoch) {
 			releaseLocalVideoSource(state, video, callID, generation)
 			announce(signaling.VideoStopped)
 			return
 		}
-		if !state.EndLocalVideoRequest(callID, generation, epoch) {
+		if !registry.EndLocalVideoRequest(callID, generation, epoch) {
 			return
 		}
 		releaseVideoEndpoints(registry, state, video, callID, generation)

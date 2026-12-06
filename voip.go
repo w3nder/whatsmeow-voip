@@ -1,14 +1,12 @@
 package voip
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
 
 	"github.com/w3nder/whatsmeow-voip/engine"
 	"github.com/w3nder/whatsmeow-voip/signaling"
@@ -16,7 +14,6 @@ import (
 
 type Options struct {
 	Backend engine.VoipMediaBackend
-	Fanout  GroupEpochFanouter
 	Now     func() time.Time
 }
 
@@ -27,7 +24,7 @@ func New(wa *whatsmeow.Client, opts Options) (*Client, error) {
 		return nil, ErrNilWhatsmeowClient
 	}
 	registry := engine.NewCallRegistry()
-	client, err := NewWhatsmeowClient(wa, WhatsmeowOptions{Registry: registry, Fanout: opts.Fanout, Now: opts.Now})
+	client, err := NewWhatsmeowClient(wa, WhatsmeowOptions{Registry: registry, Now: opts.Now})
 	if err != nil {
 		return nil, err
 	}
@@ -36,18 +33,6 @@ func New(wa *whatsmeow.Client, opts Options) (*Client, error) {
 		backend = NewMediaBackend(client)
 	}
 	registry.InstallBackend(backend)
-	if opts.Fanout == nil {
-		if native, ok := client.host.(NativeCallHost); ok {
-			client.SetFanout(NewNativeGroupEpochFanout(native))
-		}
-	}
-	host := client.host
-	wa.AddEventHandler(func(evt any) {
-		switch evt.(type) {
-		case *events.Disconnected, *events.LoggedOut, *events.StreamReplaced:
-			Disconnect(host)
-		}
-	})
 	return client, nil
 }
 
@@ -89,8 +74,4 @@ func (c *Client) OnIncomingOffer(wa *whatsmeow.Client, handler func(*signaling.I
 		}
 		handler(call)
 	})
-}
-
-func (c *Client) RejectIncoming(ctx context.Context, incoming *signaling.IncomingCall) error {
-	return c.Reject(ctx, incoming)
 }

@@ -288,17 +288,9 @@ func (c *Client) cleanupCallLinkRegistration(id string, creator types.JID, gener
 	}()
 }
 
-func (c *Client) groupTransitionLock(id string, generation uint64) (*engine.TransitionLock, bool) {
-	current, lock, ok := c.CallRegistry().CurrentGroupTransition(id)
-	if !ok || current != generation {
-		return nil, false
-	}
-	return lock, true
-}
-
 func (c *Client) synchronizeCallLinkAdmission(ctx context.Context, join *signaling.CallLinkJoin, generation uint64, rekeyRequired bool) (bool, error) {
 	registry := c.CallRegistry()
-	lock, ok := c.groupTransitionLock(join.CallID, generation)
+	lock, ok := c.CallRegistry().GroupTransitionLock(join.CallID, generation)
 	if !ok {
 		return false, ErrCallEndedDuringSetup
 	}
@@ -332,7 +324,7 @@ func (c *Client) synchronizeCallLinkAdmission(ctx context.Context, join *signali
 	join.Group = update
 	retained, hasRetained := registry.PendingGroupEpochTransactionIfCurrent(join.CallID, generation)
 	if (rekeyRequired || update.RekeyRequested) && (!hasRetained || retained < update.TransactionID) {
-		fanout, err := c.FanoutGroupEpoch(ctx, update)
+		fanout, err := c.fanoutGroupEpoch(ctx, update)
 		if err != nil {
 			return false, err
 		}
@@ -367,7 +359,7 @@ func (c *Client) SetApprovalRequired(ctx context.Context, id string, creator typ
 
 func (c *Client) SetApprovalRequiredForGeneration(ctx context.Context, id string, creator types.JID, generation uint64, enabled bool) error {
 	registry := c.CallRegistry()
-	lock, ok := c.groupTransitionLock(id, generation)
+	lock, ok := c.CallRegistry().GroupTransitionLock(id, generation)
 	if !ok {
 		return MediaError("call is no longer active")
 	}
@@ -483,7 +475,7 @@ func (c *Client) SetHandRaised(ctx context.Context, id string, creator types.JID
 
 func (c *Client) SetHandRaisedForGeneration(ctx context.Context, id string, creator types.JID, generation uint64, raised bool) error {
 	registry := c.CallRegistry()
-	lock, ok := c.groupTransitionLock(id, generation)
+	lock, ok := c.CallRegistry().GroupTransitionLock(id, generation)
 	if !ok {
 		return MediaError("call is no longer active")
 	}
@@ -523,7 +515,7 @@ func (c *Client) SetScreenShare(ctx context.Context, id string, creator types.JI
 
 func (c *Client) SetScreenShareForGeneration(ctx context.Context, id string, creator types.JID, generation uint64, state signaling.ScreenShareState, screenShareID *uint32) error {
 	registry := c.CallRegistry()
-	lock, ok := c.groupTransitionLock(id, generation)
+	lock, ok := c.CallRegistry().GroupTransitionLock(id, generation)
 	if !ok {
 		return MediaError("call is no longer active")
 	}
@@ -540,7 +532,7 @@ func (c *Client) SetScreenShareForGeneration(ctx context.Context, id string, cre
 	}
 	if state == signaling.ScreenShareStarted {
 		snapshot := group.Snapshot()
-		self, _, ok := c.DirectState().VideoStates(id, generation)
+		self, _, ok := registry.VideoStates(id, generation)
 		if snapshot == nil || snapshot.Media != "video" || !ok || self != signaling.VideoEnabled {
 			return MediaError("screen sharing requires an active local video plane")
 		}

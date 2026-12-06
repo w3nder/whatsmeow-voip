@@ -14,6 +14,12 @@ import (
 	"github.com/w3nder/whatsmeow-voip/signaling"
 )
 
+func (b *MediaBackend) sessionCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.sessions)
+}
+
 func backendTestSpec() engine.MediaSessionSpec {
 	return engine.MediaSessionSpec{
 		Key:          engine.MediaSessionKey{CallID: "SEAM-1", Generation: 1},
@@ -76,6 +82,27 @@ func TestReserveTakesTheGenerationalKey(t *testing.T) {
 		t.Fatal("the reserved session must be resident")
 	}
 	runtime.KeepAlive(session)
+}
+
+func TestADroppedSessionLeavesNoEntryBehind(t *testing.T) {
+	backend := NewMediaBackend(nil)
+	key := engine.MediaSessionKey{CallID: "SEAM-WEAK", Generation: 1}
+	func() {
+		session := backend.Reserve(key, signaling.CallDirectionOutgoing)
+		if backend.residentSession(key) == nil {
+			t.Fatal("the reserved session must be resident")
+		}
+		runtime.KeepAlive(session)
+	}()
+	for range 10 {
+		runtime.GC()
+	}
+	if backend.residentSession(key) != nil {
+		t.Fatal("a dropped session must not stay resident")
+	}
+	if backend.sessionCount() != 0 {
+		t.Fatalf("session count = %d", backend.sessionCount())
+	}
 }
 
 func TestReservePrunesSessionsDroppedBeforeOpen(t *testing.T) {
@@ -174,7 +201,7 @@ func TestTheSpecCarriesTheGenerationalIdentity(t *testing.T) {
 	}
 }
 
-func TestAGroupSpecConfiguresAGroupEngine(t *testing.T) {
+func TestAGroupSpecRidesTheSessionSpecAndConfiguresTheEngine(t *testing.T) {
 	for _, io := range []media.AudioIO{media.AudioIOEncoded, media.AudioIOPCM} {
 		spec := backendTestSpec()
 		spec.EnableMedia = true
@@ -191,7 +218,7 @@ func TestAGroupSpecConfiguresAGroupEngine(t *testing.T) {
 	}
 }
 
-func TestAShortCallKeyIsRefused(t *testing.T) {
+func TestAShortCallKeyIsRefusedWithoutBuilding(t *testing.T) {
 	spec := backendTestSpec()
 	spec.CallKey = make([]byte, 8)
 	_, err := buildEngine(spec, engine.NewSequentialTxIDs())

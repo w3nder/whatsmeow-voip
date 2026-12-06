@@ -249,7 +249,6 @@ type answerTeardown struct {
 	claimed           bool
 	unlock            func()
 	localOnlyOnCancel bool
-	cleanupCompleted  chan<- struct{}
 }
 
 func newAnswerTeardown(host DirectCallHost, registration *registeredCall) *answerTeardown {
@@ -268,16 +267,6 @@ func (t *answerTeardown) arm() {
 	t.armed = true
 }
 
-func (t *answerTeardown) signalCompleted() {
-	if t.cleanupCompleted != nil {
-		select {
-		case t.cleanupCompleted <- struct{}{}:
-		default:
-		}
-		t.cleanupCompleted = nil
-	}
-}
-
 func (t *answerTeardown) disarm() {
 	t.armed = false
 	t.claimed = false
@@ -285,11 +274,14 @@ func (t *answerTeardown) disarm() {
 		t.unlock()
 		t.unlock = nil
 	}
-	t.signalCompleted()
 }
 
 func (t *answerTeardown) terminate(ctx context.Context) {
 	if !t.armed {
+		return
+	}
+	if ctx.Err() != nil {
+		t.drop()
 		return
 	}
 	unlock, err := LockAnswerTransition(ctx, t.host, t.callID)
@@ -339,9 +331,7 @@ func (t *answerTeardown) drop() {
 	generation := t.generation
 	claimed := t.claimed
 	unlock := t.unlock
-	completed := t.cleanupCompleted
 	t.unlock = nil
-	t.cleanupCompleted = nil
 	t.armed = false
 	t.claimed = false
 	go func() {
@@ -360,12 +350,6 @@ func (t *answerTeardown) drop() {
 		if claimed || registry.RemoveIfCurrent(callID, generation) {
 			SendAnswerTerminate(ctx, host, callID, peerJID, callCreator)
 		}
-		if completed != nil {
-			select {
-			case completed <- struct{}{}:
-			default:
-			}
-		}
 	}()
 }
 
@@ -377,7 +361,6 @@ type groupOfferTeardown struct {
 	generation              uint64
 	terminateOnlyIfAdmitted bool
 	armed                   bool
-	completed               chan<- struct{}
 }
 
 func newGroupOfferTeardown(host DirectCallHost, registration *registeredCall) *groupOfferTeardown {
@@ -414,16 +397,7 @@ func (t *groupOfferTeardown) drop() {
 	callCreator := t.callCreator
 	generation := t.generation
 	terminateOnlyIfAdmitted := t.terminateOnlyIfAdmitted
-	completed := t.completed
 	go func() {
-		defer func() {
-			if completed != nil {
-				select {
-				case completed <- struct{}{}:
-				default:
-				}
-			}
-		}()
 		ctx := context.Background()
 		unlock, err := LockAnswerTransition(ctx, host, callID)
 		if err != nil {
@@ -521,6 +495,9 @@ func sendAnswerNode(ctx context.Context, host DirectCallHost, registration *regi
 		teardown.terminate(ctx)
 		return asCallError(err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := registration.ensureCurrent(); err != nil {
 		return err
 	}
@@ -564,8 +541,8 @@ func waitForGroupRelay(ctx context.Context, registry *engine.CallRegistry, callI
 	}
 }
 
-func waitForGroupRelayWithTimeout(ctx context.Context, registry *engine.CallRegistry, callID string, generation uint64) (*signaling.GroupCallUpdate, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, OfferAckRelayTimeout)
+func waitForGroupRelayWithTimeout(ctx context.Context, registry *engine.CallRegistry, callID string, generation uint64, timeout time.Duration) (*signaling.GroupCallUpdate, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	update, err := waitForGroupRelay(waitCtx, registry, callID, generation)
 	if err != nil && ctx.Err() == nil && waitCtx.Err() != nil {
@@ -606,9 +583,13 @@ func raceOpen(ctx context.Context, backend engine.VoipMediaBackend, spec engine.
 		return err, false, nil
 	case <-ended.done():
 		cancel()
+		if err := <-result; err == nil {
+			return nil, false, nil
+		}
 		return nil, true, nil
 	case <-ctx.Done():
 		cancel()
+		<-result
 		return nil, false, ctx.Err()
 	}
 }

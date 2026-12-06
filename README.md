@@ -133,7 +133,7 @@ Vinculada a um grupo do WhatsApp:
 
 ```go
 group, _ := types.ParseJID("120363000000000000@g.us")
-handle, err := calls.GroupBoundCall(ctx, group, nil, opts)
+handle, err := calls.GroupBoundCall(ctx, group, opts)
 ```
 
 Controles de grupo: `handle.InviteParticipant`, `handle.RingParticipant`, `handle.SetApprovalRequired`, `handle.AdmitWaitingUser`, `handle.DenyWaitingUser` e `handle.GroupState()`.

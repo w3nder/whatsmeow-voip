@@ -6,11 +6,17 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"go.mau.fi/libsignal/keys/prekey"
+	"go.mau.fi/libsignal/protocol"
+	"go.mau.fi/libsignal/session"
+	"go.mau.fi/libsignal/signalerror"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 
 	"github.com/w3nder/whatsmeow-voip/engine"
@@ -28,17 +34,19 @@ var (
 )
 
 type WhatsmeowHost struct {
-	wa       *whatsmeow.Client
-	state    *DirectCallState
-	ackMu    sync.Mutex
-	ackWaits map[string]struct{}
+	wa                   *whatsmeow.Client
+	state                *DirectCallState
+	ackMu                sync.Mutex
+	ackWaits             map[string]struct{}
+	abProps              *ABPropsCache
+	abPropsFetchDisabled atomic.Bool
 }
 
 func NewWhatsmeowHost(wa *whatsmeow.Client, registry *engine.CallRegistry) *WhatsmeowHost {
 	if registry == nil {
 		registry = engine.NewCallRegistry()
 	}
-	return &WhatsmeowHost{wa: wa, state: NewDirectCallState(registry), ackWaits: make(map[string]struct{})}
+	return &WhatsmeowHost{wa: wa, state: NewDirectCallState(registry), ackWaits: make(map[string]struct{}), abProps: NewABPropsCache()}
 }
 
 func (h *WhatsmeowHost) Whatsmeow() *whatsmeow.Client {
@@ -69,15 +77,33 @@ func (h *WhatsmeowHost) NamespaceAlias(ctx context.Context, peer types.JID) (typ
 	if h.wa.Store == nil || h.wa.Store.LIDs == nil {
 		return types.JID{}, false
 	}
-	alias, err := h.wa.Store.GetAltJID(ctx, peer.ToNonAD())
-	if err != nil || alias.IsEmpty() {
+	var alias types.JID
+	var server string
+	var err error
+	switch peer.Server {
+	case types.HiddenUserServer, types.HostedLIDServer:
+		alias, err = h.wa.Store.LIDs.GetPNForLID(ctx, types.NewJID(peer.User, types.HiddenUserServer))
+		server = types.DefaultUserServer
+		if peer.Server == types.HostedLIDServer {
+			server = types.HostedServer
+		}
+	case types.DefaultUserServer, types.HostedServer:
+		alias, err = h.wa.Store.LIDs.GetLIDForPN(ctx, types.NewJID(peer.User, types.DefaultUserServer))
+		server = types.HiddenUserServer
+		if peer.Server == types.HostedServer {
+			server = types.HostedLIDServer
+		}
+	default:
 		return types.JID{}, false
 	}
-	return alias, true
+	if err != nil || alias.User == "" {
+		return types.JID{}, false
+	}
+	return types.JID{User: alias.User, Server: server, Device: peer.Device, RawAgent: peer.RawAgent, Integrator: peer.Integrator}, true
 }
 
 func (h *WhatsmeowHost) LearnIdentity(ctx context.Context, lid, pn types.JID, offline, hasUsername bool) error {
-	if hasUsername {
+	if hasUsername && h.usernamePrivacyHidesMapping() {
 		return nil
 	}
 	if h.wa.Store == nil || h.wa.Store.LIDs == nil {
@@ -86,14 +112,47 @@ func (h *WhatsmeowHost) LearnIdentity(ctx context.Context, lid, pn types.JID, of
 	lid = types.NewJID(lid.User, types.HiddenUserServer)
 	pn = types.NewJID(pn.User, types.DefaultUserServer)
 	known, err := h.wa.Store.LIDs.GetPNForLID(ctx, lid)
-	if err == nil && !known.IsEmpty() && known.User != pn.User {
+	if err != nil {
+		if offline {
+			return nil
+		}
+		return SetupError(err.Error())
+	}
+	if !known.IsEmpty() && known.User != pn.User {
+		h.reconcileLIDMapping(pn)
 		return nil
 	}
 	err = h.wa.Store.LIDs.PutLIDMapping(ctx, lid, pn)
-	if err != nil && !offline {
+	if offline {
+		return nil
+	}
+	if err != nil {
+		return SetupError(err.Error())
+	}
+	if err := h.wa.Store.Sessions.MigratePNToLID(ctx, pn, lid); err != nil {
 		return SetupError(err.Error())
 	}
 	return nil
+}
+
+func (h *WhatsmeowHost) reconcileLIDMapping(pn types.JID) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), CallServiceRequestTimeout)
+		defer cancel()
+		users, err := h.wa.GetUserInfo(ctx, []types.JID{pn})
+		if err != nil {
+			vlog().Debug("voip: LID reconcile usync query failed", "error", err)
+			return
+		}
+		for jid, user := range users {
+			if user.LID.IsEmpty() {
+				continue
+			}
+			if err := h.wa.Store.Sessions.MigratePNToLID(ctx, jid.ToNonAD(), user.LID.ToNonAD()); err != nil {
+				vlog().Warn("voip: LID reconcile migration failed", "error", err)
+			}
+		}
+	}()
 }
 
 func (h *WhatsmeowHost) IsConnected() bool {
@@ -138,7 +197,7 @@ func (h *WhatsmeowHost) validateSender() error {
 	return nil
 }
 
-func (h *WhatsmeowHost) wouldEmitPkmsg(ctx context.Context, device types.JID) (bool, error) {
+func (h *WhatsmeowHost) WouldEmitPkmsg(ctx context.Context, device types.JID) (bool, error) {
 	target := device
 	if device.Server == types.DefaultUserServer {
 		if lid, ok := h.currentLID(ctx, device); ok {
@@ -146,14 +205,35 @@ func (h *WhatsmeowHost) wouldEmitPkmsg(ctx context.Context, device types.JID) (b
 			target.Device = device.Device
 		}
 	}
-	exists, err := h.wa.Store.ContainsSession(ctx, target.SignalAddress())
+	sess, err := h.wa.Store.LoadSession(ctx, target.SignalAddress())
 	if err != nil {
 		return false, err
 	}
-	return !exists, nil
+	if sess == nil || sess.IsFresh() {
+		return true, nil
+	}
+	state := sess.SessionState()
+	return state == nil || state.HasUnacknowledgedPreKeyMessage(), nil
+}
+
+func (h *WhatsmeowHost) HasAccount() bool {
+	return h.wa.Store != nil && h.wa.Store.Account != nil
+}
+
+func (h *WhatsmeowHost) DispatchEvent(evt any) {
+	h.wa.DangerousInternals().DispatchEvent(evt)
+}
+
+func (h *WhatsmeowHost) SendAck(ctx context.Context, node *waBinary.Node) error {
+	h.wa.DangerousInternals().SendAck(ctx, node, 0)
+	return nil
 }
 
 func (h *WhatsmeowHost) PrepareKeys(ctx context.Context, peer types.JID, plaintext []byte) (DirectCallKeys, error) {
+	role := h.SendingIdentityRole()
+	if role.Validate() != nil {
+		return DirectCallKeys{}, ErrMissingDeviceIdentity
+	}
 	if err := h.validateSender(); err != nil {
 		return DirectCallKeys{}, err
 	}
@@ -170,13 +250,13 @@ func (h *WhatsmeowHost) PrepareKeys(ctx context.Context, peer types.JID, plainte
 		return DirectCallKeys{}, ErrNoDevices
 	}
 	ringDevices := append([]types.JID(nil), devices...)
-	if h.wa.Store.Account == nil {
+	if !h.HasAccount() && role.RequiresAccount() {
 		wouldPkmsg := make([]bool, 0, len(devices))
 		for _, device := range devices {
 			if err := h.state.EnsureEpoch(epoch); err != nil {
 				return DirectCallKeys{}, err
 			}
-			pkmsg, err := h.wouldEmitPkmsg(ctx, device)
+			pkmsg, err := h.WouldEmitPkmsg(ctx, device)
 			if err != nil {
 				return DirectCallKeys{}, SetupError(err.Error())
 			}
@@ -198,35 +278,12 @@ func (h *WhatsmeowHost) EncryptKnownCallKeys(ctx context.Context, devices, ringD
 		return DirectCallKeys{}, err
 	}
 	epoch := h.state.Epoch()
-	unpadded, err := UnpadMessage(plaintext, 2)
-	if err != nil {
-		return DirectCallKeys{}, SetupError(err.Error())
-	}
-	internals := h.wa.DangerousInternals()
-	participants, includeIdentity, err := internals.EncryptMessageForDevices(ctx, devices, internals.GenerateRequestID(), unpadded, nil, nil)
+	encrypted, includeIdentity, err := h.encryptForDevices(ctx, devices, plaintext)
 	if err != nil {
 		return DirectCallKeys{}, SetupError(err.Error())
 	}
 	if err := h.state.EnsureEpoch(epoch); err != nil {
 		return DirectCallKeys{}, err
-	}
-	encrypted := make(map[types.JID]signaling.OfferDeviceKey, len(participants))
-	for i := range participants {
-		participant := &participants[i]
-		jid, ok := participant.Attrs["jid"].(types.JID)
-		if participant.Tag != "to" || !ok {
-			continue
-		}
-		enc, ok := participant.GetOptionalChildByTag("enc")
-		if !ok {
-			continue
-		}
-		ciphertext, ok := enc.Content.([]byte)
-		if !ok {
-			continue
-		}
-		encType, _ := enc.Attrs["type"].(string)
-		encrypted[jid] = signaling.OfferDeviceKey{DeviceJID: jid, Ciphertext: ciphertext, EncType: encType}
 	}
 	deviceKeys := make([]signaling.OfferDeviceKey, 0, len(devices))
 	for _, device := range devices {
@@ -242,7 +299,7 @@ func (h *WhatsmeowHost) EncryptKnownCallKeys(ctx context.Context, devices, ringD
 		if h.wa.Store.Account == nil {
 			return DirectCallKeys{}, ErrMissingDeviceIdentity
 		}
-		identity, ok := internals.MakeDeviceIdentityNode().Content.([]byte)
+		identity, ok := h.wa.DangerousInternals().MakeDeviceIdentityNode().Content.([]byte)
 		if !ok {
 			return DirectCallKeys{}, ErrMissingDeviceIdentity
 		}
@@ -253,6 +310,188 @@ func (h *WhatsmeowHost) EncryptKnownCallKeys(ctx context.Context, devices, ringD
 		RingDevices:    append([]types.JID(nil), ringDevices...),
 		DeviceIdentity: deviceIdentity,
 	}, nil
+}
+
+type signalTargets struct {
+	identities map[types.JID]types.JID
+	owners     map[string]types.JID
+	addresses  []string
+}
+
+func (h *WhatsmeowHost) resolveSignalTargets(ctx context.Context, devices []types.JID) (signalTargets, error) {
+	device := h.wa.Store
+	internals := h.wa.DangerousInternals()
+	ownPN, ownLID := device.GetJID(), device.GetLID()
+	var pnDevices []types.JID
+	for _, jid := range devices {
+		if jid.Server == types.DefaultUserServer {
+			pnDevices = append(pnDevices, jid)
+		}
+	}
+	lidMappings, err := device.LIDs.GetManyLIDsForPNs(ctx, pnDevices)
+	if err != nil {
+		return signalTargets{}, fmt.Errorf("failed to fetch LID mappings: %w", err)
+	}
+	targets := signalTargets{
+		identities: make(map[types.JID]types.JID, len(devices)),
+		owners:     make(map[string]types.JID, len(devices)),
+		addresses:  make([]string, 0, len(devices)),
+	}
+	for _, jid := range devices {
+		if jid == ownPN || jid == ownLID {
+			continue
+		}
+		identity := jid
+		if jid.Server == types.DefaultUserServer {
+			if lid, ok := lidMappings[jid]; ok && !lid.IsEmpty() {
+				internals.MigrateSessionStore(ctx, jid, lid)
+				identity = lid
+			}
+		}
+		targets.identities[jid] = identity
+		address := identity.SignalAddress().String()
+		targets.addresses = append(targets.addresses, address)
+		targets.owners[address] = jid
+	}
+	return targets, nil
+}
+
+func (h *WhatsmeowHost) AssertSessions(ctx context.Context, devices []types.JID) error {
+	if err := h.validateSender(); err != nil {
+		return err
+	}
+	if len(devices) == 0 {
+		return nil
+	}
+	device := h.wa.Store
+	targets, err := h.resolveSignalTargets(ctx, devices)
+	if err != nil {
+		return err
+	}
+	existing, ctx, err := device.WithCachedSessions(ctx, targets.addresses)
+	if err != nil {
+		return err
+	}
+	var missing []types.JID
+	for _, address := range targets.addresses {
+		if !existing[address] {
+			missing = append(missing, targets.owners[address])
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	bundles := h.wa.DangerousInternals().FetchPreKeysNoError(ctx, missing)
+	if bundles == nil {
+		return fmt.Errorf("failed to fetch prekeys for %d device(s)", len(missing))
+	}
+	for _, jid := range missing {
+		bundle, ok := bundles[jid]
+		if !ok || bundle == nil {
+			vlog().Warn("call: no prekey bundle for device", "device", jid.String())
+			continue
+		}
+		identity := targets.identities[jid]
+		builder := session.NewBuilderFromSignal(device, identity.SignalAddress(), store.SignalProtobufSerializer)
+		if err := h.processBundle(ctx, builder, identity, bundle); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			vlog().Warn("call: failed to establish session", "device", jid.String(), "error", err)
+		}
+	}
+	if err := device.PutCachedSessions(ctx); err != nil {
+		return fmt.Errorf("failed to save cached sessions: %w", err)
+	}
+	return nil
+}
+
+func (h *WhatsmeowHost) processBundle(ctx context.Context, builder *session.Builder, to types.JID, bundle *prekey.Bundle) error {
+	err := builder.ProcessBundle(ctx, bundle)
+	if h.wa.AutoTrustIdentity && errors.Is(err, signalerror.ErrUntrustedIdentity) {
+		if err = h.wa.DangerousInternals().ClearUntrustedIdentity(ctx, to); err != nil {
+			return fmt.Errorf("failed to clear untrusted identity: %w", err)
+		}
+		err = builder.ProcessBundle(ctx, bundle)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to process prekey bundle: %w", err)
+	}
+	return nil
+}
+
+func (h *WhatsmeowHost) encryptForDevices(ctx context.Context, devices []types.JID, plaintext []byte) (map[types.JID]signaling.OfferDeviceKey, bool, error) {
+	device := h.wa.Store
+	targets, err := h.resolveSignalTargets(ctx, devices)
+	if err != nil {
+		return nil, false, err
+	}
+	existing, ctx, err := device.WithCachedSessions(ctx, targets.addresses)
+	if err != nil {
+		return nil, false, err
+	}
+	var missing []types.JID
+	for address, exists := range existing {
+		if !exists {
+			missing = append(missing, targets.owners[address])
+		}
+	}
+	bundles := h.wa.DangerousInternals().FetchPreKeysNoError(ctx, missing)
+	encrypted := make(map[types.JID]signaling.OfferDeviceKey, len(targets.identities))
+	includeIdentity := false
+	for _, jid := range devices {
+		identity, ok := targets.identities[jid]
+		if !ok {
+			continue
+		}
+		key, err := h.encryptForDevice(ctx, plaintext, identity, bundles[jid], existing)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, err
+			}
+			vlog().Warn("call: failed to encrypt call key", "device", jid.String(), "error", err)
+			continue
+		}
+		key.DeviceJID = jid
+		encrypted[jid] = key
+		if key.EncType == EncTypePreKeyMessage.String() && h.wa.MessengerConfig == nil {
+			includeIdentity = true
+		}
+	}
+	if err := device.PutCachedSessions(ctx); err != nil {
+		return nil, false, fmt.Errorf("failed to save cached sessions: %w", err)
+	}
+	return encrypted, includeIdentity, nil
+}
+
+func (h *WhatsmeowHost) encryptForDevice(ctx context.Context, plaintext []byte, to types.JID, bundle *prekey.Bundle, existing map[string]bool) (signaling.OfferDeviceKey, error) {
+	address := to.SignalAddress()
+	builder := session.NewBuilderFromSignal(h.wa.Store, address, store.SignalProtobufSerializer)
+	if bundle != nil {
+		if err := h.processBundle(ctx, builder, to, bundle); err != nil {
+			return signaling.OfferDeviceKey{}, err
+		}
+	} else {
+		exists, checked := existing[address.String()]
+		if !checked {
+			var err error
+			if exists, err = h.wa.Store.ContainsSession(ctx, address); err != nil {
+				return signaling.OfferDeviceKey{}, err
+			}
+		}
+		if !exists {
+			return signaling.OfferDeviceKey{}, fmt.Errorf("%w with %s", whatsmeow.ErrNoSession, address.String())
+		}
+	}
+	ciphertext, err := session.NewCipher(builder, address).Encrypt(ctx, plaintext)
+	if err != nil {
+		return signaling.OfferDeviceKey{}, fmt.Errorf("cipher encryption failed: %w", err)
+	}
+	encType := EncTypeMessage
+	if ciphertext.Type() == protocol.PREKEY_TYPE {
+		encType = EncTypePreKeyMessage
+	}
+	return signaling.OfferDeviceKey{Ciphertext: ciphertext.Serialize(), EncType: encType.String()}, nil
 }
 
 func (h *WhatsmeowHost) Decrypt(ctx context.Context, peer types.JID, encType EncType, ciphertext []byte) ([]byte, error) {
@@ -321,38 +560,19 @@ func (h *WhatsmeowHost) WatchAck(id string) (*CallAck, error) {
 	}
 	h.ackWaits[id] = struct{}{}
 	h.ackMu.Unlock()
-	internals := h.wa.DangerousInternals()
-	ch := internals.WaitResponse(id)
-	var receivedMu sync.Mutex
-	received := false
+	ch := h.wa.DangerousInternals().WaitResponse(id)
 	wait := func(ctx context.Context) (*waBinary.Node, error) {
 		select {
 		case node, ok := <-ch:
 			if !ok || node == nil {
 				return nil, ResponseError("response channel closed")
 			}
-			receivedMu.Lock()
-			received = true
-			receivedMu.Unlock()
 			return node, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
 	release := func() {
-		receivedMu.Lock()
-		done := received
-		receivedMu.Unlock()
-		if !done {
-			select {
-			case node, ok := <-ch:
-				done = ok && node != nil
-			default:
-			}
-		}
-		if !done {
-			internals.CancelResponse(id, ch)
-		}
 		h.ackMu.Lock()
 		delete(h.ackWaits, id)
 		h.ackMu.Unlock()
@@ -361,9 +581,9 @@ func (h *WhatsmeowHost) WatchAck(id string) (*CallAck, error) {
 }
 
 type WhatsmeowOptions struct {
-	Registry *engine.CallRegistry
-	Fanout   GroupEpochFanouter
-	Now      func() time.Time
+	Registry            *engine.CallRegistry
+	Now                 func() time.Time
+	DisableABPropsFetch bool
 }
 
 func NewWhatsmeowClient(wa *whatsmeow.Client, opts WhatsmeowOptions) (*Client, error) {
@@ -371,16 +591,9 @@ func NewWhatsmeowClient(wa *whatsmeow.Client, opts WhatsmeowOptions) (*Client, e
 		return nil, ErrNilWhatsmeowClient
 	}
 	host := NewWhatsmeowHost(wa, opts.Registry)
+	host.SetABPropsFetch(!opts.DisableABPropsFetch)
 	internals := wa.DangerousInternals()
-	client := NewClient(host, ClientOptions{
-		Dispatch: func(evt any) { internals.DispatchEvent(evt) },
-		SendAck: func(ctx context.Context, node *waBinary.Node) error {
-			internals.SendAck(ctx, node, 0)
-			return nil
-		},
-		Fanout: opts.Fanout,
-		Now:    opts.Now,
-	})
+	client := NewClient(host, ClientOptions{Now: opts.Now})
 	if err := InstallCallHook(wa, func(ctx context.Context, node *waBinary.Node) {
 		if !client.HandleCallStanza(ctx, node) {
 			internals.SendAck(ctx, node, 0)
@@ -388,6 +601,7 @@ func NewWhatsmeowClient(wa *whatsmeow.Client, opts WhatsmeowOptions) (*Client, e
 	}); err != nil {
 		return nil, err
 	}
+	wa.AddEventHandler(host.handleConnectionEvent)
 	return client, nil
 }
 

@@ -15,6 +15,7 @@ import (
 )
 
 type facadeHost struct {
+	nativeTestHost
 	state     *DirectCallState
 	backend   *engine.FakeMediaBackend
 	connected atomic.Bool
@@ -193,5 +194,3 @@ var _ engine.EncodedAudioSink = (*EncodedAudio)(nil)
 var _ engine.VideoSource = (*VideoPipe)(nil)
 var _ engine.VideoSink = (*VideoPipe)(nil)
 var _ engine.VoipMediaBackend = (*MediaBackend)(nil)
-var _ GroupEpochFanouter = (*NativeGroupEpochFanout)(nil)
-var _ GroupRoutingResolver = (*WhatsmeowHost)(nil)

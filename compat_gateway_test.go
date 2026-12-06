@@ -327,7 +327,7 @@ func (g *gatewayCaller) GroupCallByID(ctx context.Context, groupID string, opts 
 	}
 	c := newGatewayCall(g, opts.Video, true)
 	c.peer = group
-	handle, err := g.client.GroupBoundCall(ctx, group, nil, c.options())
+	handle, err := g.client.GroupBoundCall(ctx, group, c.options())
 	return g.start(c, handle, err)
 }
 

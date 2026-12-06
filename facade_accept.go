@@ -128,6 +128,9 @@ func (c *Client) Accept(ctx context.Context, incoming *signaling.IncomingCall, o
 }
 
 func AcceptDirect(ctx context.Context, host DirectCallHost, incoming *signaling.IncomingCall, opts AcceptOptions) (*CallHandle, error) {
+	if err := EnsureHostConnected(host); err != nil {
+		return nil, err
+	}
 	endpoints, err := opts.endpoints()
 	if err != nil {
 		return nil, err
@@ -136,6 +139,9 @@ func AcceptDirect(ctx context.Context, host DirectCallHost, incoming *signaling.
 }
 
 func CallDirectHost(ctx context.Context, host DirectCallHost, peer types.JID, opts CallOptions) (*CallHandle, error) {
+	if err := EnsureHostConnected(host); err != nil {
+		return nil, err
+	}
 	endpoints, err := opts.endpoints()
 	if err != nil {
 		return nil, err
@@ -320,7 +326,7 @@ func (c *Client) acceptGroup(ctx context.Context, incoming *signaling.IncomingCa
 			if err := sendAnswerNode(ctx, c.host, registration, teardown, accept); err != nil {
 				return nil, err
 			}
-			relayed, err := waitForGroupRelayWithTimeout(ctx, registry, offer.CallID, registration.generation)
+			relayed, err := waitForGroupRelayWithTimeout(ctx, registry, offer.CallID, registration.generation, c.relayAckTimeout)
 			if err != nil {
 				return nil, err
 			}

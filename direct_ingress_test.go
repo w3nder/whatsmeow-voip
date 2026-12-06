@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
@@ -31,6 +32,7 @@ type learnedIdentity struct {
 }
 
 type fakeHost struct {
+	nativeTestHost
 	state       *DirectCallState
 	connected   atomic.Bool
 	mu          sync.Mutex
@@ -42,6 +44,59 @@ type fakeHost struct {
 	learnGate   *testGate
 	acks        map[string]chan *waBinary.Node
 	sendErr     error
+	lidToPN     map[string]string
+	noOwnLID    atomic.Bool
+	attempts    atomic.Int64
+	failFrom    atomic.Int64
+	blocking    *blockingTransport
+	attemptGate *sendAttemptGate
+	nextID      atomic.Uint64
+	tokenless   atomic.Bool
+}
+
+type sendAttemptGate struct {
+	attempt int64
+	fail    bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newSendAttemptGate(attempt int64, fail bool) *sendAttemptGate {
+	return &sendAttemptGate{attempt: attempt, fail: fail, entered: make(chan struct{}, 1), release: make(chan struct{}, 1)}
+}
+
+func (g *sendAttemptGate) awaitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gated send attempt never started")
+	}
+}
+
+type blockingTransport struct {
+	started chan struct{}
+	release chan struct{}
+	gated   *atomic.Bool
+}
+
+func newBlockingTransport() *blockingTransport {
+	return &blockingTransport{started: make(chan struct{}, 1), release: make(chan struct{}, 1)}
+}
+
+func (b *blockingTransport) waitStarted(t *testing.T, done <-chan bool) {
+	t.Helper()
+	select {
+	case <-b.started:
+	case <-done:
+		t.Fatal("handler completed before the blocked send")
+	case <-time.After(5 * time.Second):
+		t.Fatal("send never started")
+	}
+}
+
+func (b *blockingTransport) releaseOne() {
+	b.release <- struct{}{}
 }
 
 var errUnexpectedHostCall = errors.New("unexpected host call")
@@ -51,29 +106,92 @@ func newFakeHost() *fakeHost {
 		state:   NewDirectCallState(engine.NewCallRegistry()),
 		aliases: make(map[types.JID]types.JID),
 		acks:    make(map[string]chan *waBinary.Node),
+		lidToPN: make(map[string]string),
 	}
 	h.connected.Store(true)
 	return h
 }
 
+func (h *fakeHost) addLIDPNMapping(lid, pn string) {
+	h.mu.Lock()
+	h.lidToPN[lid] = pn
+	h.mu.Unlock()
+}
+
+func (h *fakeHost) failSendsFrom(attempt int64) {
+	h.failFrom.Store(attempt + 1)
+}
+
+func (h *fakeHost) sendAttempts() int64 {
+	return h.attempts.Load()
+}
+
+func (h *fakeHost) transport(ctx context.Context) error {
+	attempt := h.attempts.Add(1) - 1
+	if limit := h.failFrom.Load(); limit > 0 && attempt >= limit-1 {
+		return errors.New("injected transport send failure")
+	}
+	if g := h.attemptGate; g != nil && attempt == g.attempt {
+		g.entered <- struct{}{}
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if g.fail {
+			return errors.New("injected gated send failure")
+		}
+	}
+	if b := h.blocking; b != nil && (b.gated == nil || b.gated.Swap(false)) {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (h *fakeHost) SendAck(ctx context.Context, node *waBinary.Node) error {
+	if err := h.transport(ctx); err != nil {
+		return err
+	}
+	return h.nativeTestHost.SendAck(ctx, node)
+}
+
 func (h *fakeHost) CallState() *DirectCallState { return h.state }
-func (h *fakeHost) OwnLID() (types.JID, bool)   { return ownTestJID(), true }
+func (h *fakeHost) OwnLID() (types.JID, bool) {
+	if h.noOwnLID.Load() {
+		return types.JID{}, false
+	}
+	return ownTestJID(), true
+}
 func (h *fakeHost) OwnPN() (types.JID, bool) {
 	pn := types.NewJID("15550000001", types.DefaultUserServer)
 	pn.Device = 1
 	return pn, true
 }
-func (h *fakeHost) IsConnected() bool         { return h.connected.Load() }
-func (h *fakeHost) GenerateRequestID() string { return "INGRESS-OUT" }
+func (h *fakeHost) IsConnected() bool { return h.connected.Load() }
+func (h *fakeHost) GenerateRequestID() string {
+	return fmt.Sprintf("INGRESS-OUT-%d", h.nextID.Add(1))
+}
 
-func (h *fakeHost) LearnIdentity(_ context.Context, lid, pn types.JID, offline, hasUsername bool) error {
+func (h *fakeHost) LearnIdentity(ctx context.Context, lid, pn types.JID, offline, hasUsername bool) error {
 	h.mu.Lock()
 	gate := h.learnGate
 	h.learnGate = nil
 	h.mu.Unlock()
 	if gate != nil {
 		gate.entered <- struct{}{}
-		<-gate.release
+		select {
+		case <-gate.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	h.mu.Lock()
 	h.learned = append(h.learned, learnedIdentity{lid, pn, offline, hasUsername})
@@ -92,8 +210,22 @@ func (h *fakeHost) NamespaceAlias(_ context.Context, jid types.JID) (types.JID, 
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	alias, ok := h.aliases[jid]
-	return alias, ok
+	if alias, ok := h.aliases[jid]; ok {
+		return alias, true
+	}
+	switch jid.Server {
+	case types.HiddenUserServer:
+		if pn, ok := h.lidToPN[jid.User]; ok {
+			return types.JID{User: pn, Server: types.DefaultUserServer, Device: jid.Device}, true
+		}
+	case types.DefaultUserServer:
+		for lid, pn := range h.lidToPN {
+			if pn == jid.User {
+				return types.JID{User: lid, Server: types.HiddenUserServer, Device: jid.Device}, true
+			}
+		}
+	}
+	return types.JID{}, false
 }
 
 func (h *fakeHost) ResolvePeer(context.Context, types.JID) (types.JID, error) {
@@ -109,12 +241,18 @@ func (h *fakeHost) Decrypt(context.Context, types.JID, EncType, []byte) ([]byte,
 }
 
 func (h *fakeHost) ReadToken(context.Context, types.JID) ([]byte, error) {
+	if h.tokenless.Load() {
+		return nil, nil
+	}
 	return nil, errUnexpectedHostCall
 }
 
 func (h *fakeHost) IssueToken(context.Context, types.JID) {}
 
 func (h *fakeHost) SendNode(ctx context.Context, node waBinary.Node) error {
+	if err := h.transport(ctx); err != nil {
+		return err
+	}
 	h.mu.Lock()
 	if h.sendErr != nil {
 		h.mu.Unlock()
@@ -260,7 +398,7 @@ func TestUnknownNamespacePreacceptCachesOnlyWithATrustedCreator(t *testing.T) {
 		if tc.validCreator && tc.oppositeNamespace {
 			want = signaling.CapabilityClear
 		}
-		if got := h.state.ResolvePeerCapability("DIRECT-INGRESS", phone, signaling.CapabilityUnknown); got != want {
+		if got := h.state.Registry().ResolvePeerCapability("DIRECT-INGRESS", phone, signaling.CapabilityUnknown); got != want {
 			t.Fatalf("%+v: capability = %v, want %v", tc, got, want)
 		}
 		if len(h.sentNodes()) != 0 {

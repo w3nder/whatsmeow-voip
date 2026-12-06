@@ -19,14 +19,12 @@ func newTestClient() (*Client, *fakeHost, *[]any) {
 	host := newFakeHost()
 	var mu sync.Mutex
 	events := &[]any{}
-	client := NewClient(host, ClientOptions{
-		Dispatch: func(evt any) {
-			mu.Lock()
-			*events = append(*events, evt)
-			mu.Unlock()
-		},
-		SendAck: func(context.Context, *waBinary.Node) error { return nil },
+	host.setDispatch(func(evt any) {
+		mu.Lock()
+		*events = append(*events, evt)
+		mu.Unlock()
 	})
+	client := NewClient(host, ClientOptions{})
 	return client, host, events
 }
 

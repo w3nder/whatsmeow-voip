@@ -14,8 +14,14 @@ type NativeCallHost interface {
 	DirectCallHost
 	ResolveRecipientToLID(ctx context.Context, target types.JID) (types.JID, bool)
 	GetUserDevices(ctx context.Context, jids []types.JID) ([]types.JID, error)
+	AssertSessions(ctx context.Context, devices []types.JID) error
+	WouldEmitPkmsg(ctx context.Context, device types.JID) (bool, error)
+	HasAccount() bool
 	EncryptKnownCallKeys(ctx context.Context, devices, ringDevices []types.JID, paddedPlaintext []byte) (DirectCallKeys, error)
 	SendingIdentityRole() signaling.SenderIdentityRole
+	GroupParticipants(ctx context.Context, group types.JID) ([]types.JID, error)
+	DispatchEvent(evt any)
+	SendAck(ctx context.Context, node *waBinary.Node) error
 }
 
 func (h *WhatsmeowHost) ResolveRecipientToLID(ctx context.Context, target types.JID) (types.JID, bool) {
@@ -59,22 +65,9 @@ func (f *groupEpochFanout) Commit(apply func(epoch []byte) error) error {
 	return nil
 }
 
-func (f *groupEpochFanout) Abandon() {
-	clear(f.rawEpoch)
-	f.teardown.drop()
-}
-
-type NativeGroupEpochFanout struct {
-	host NativeCallHost
-}
-
-func NewNativeGroupEpochFanout(host NativeCallHost) *NativeGroupEpochFanout {
-	return &NativeGroupEpochFanout{host: host}
-}
-
-func (n *NativeGroupEpochFanout) FanoutGroupEpoch(ctx context.Context, update *signaling.GroupCallUpdate) (GroupEpochFanout, error) {
-	generation, hasGeneration := HostRegistry(n.host).GenerationOf(update.CallID)
-	return fanoutGroupEpochForGeneration(ctx, n.host, update, generation, hasGeneration)
+func (c *Client) fanoutGroupEpoch(ctx context.Context, update *signaling.GroupCallUpdate) (*groupEpochFanout, error) {
+	generation, hasGeneration := c.CallRegistry().GenerationOf(update.CallID)
+	return fanoutGroupEpochForGeneration(ctx, c.host, update, generation, hasGeneration)
 }
 
 func ensureGroupRekeyGeneration(host DirectCallHost, callID string, generation uint64, hasGeneration bool) error {
@@ -115,12 +108,12 @@ func groupEpochRecipients(update *signaling.GroupCallUpdate, ownLID types.JID, o
 	return recipients
 }
 
-func fanoutGroupEpochForGeneration(ctx context.Context, host NativeCallHost, update *signaling.GroupCallUpdate, generation uint64, hasGeneration bool) (GroupEpochFanout, error) {
+func fanoutGroupEpochForGeneration(ctx context.Context, host NativeCallHost, update *signaling.GroupCallUpdate, generation uint64, hasGeneration bool) (*groupEpochFanout, error) {
 	if err := ensureGroupRekeyGeneration(host, update.CallID, generation, hasGeneration); err != nil {
 		return nil, err
 	}
 	teardown := newGroupRekeyTeardown(host, update, generation, hasGeneration)
-	fail := func(err error) (GroupEpochFanout, error) {
+	fail := func(err error) (*groupEpochFanout, error) {
 		teardown.drop()
 		return nil, err
 	}
@@ -137,6 +130,11 @@ func fanoutGroupEpochForGeneration(ctx context.Context, host NativeCallHost, upd
 		ownPN = &pn
 	}
 	recipients := groupEpochRecipients(update, ownLID, ownPN)
+	if len(recipients) > 0 {
+		if err := host.AssertSessions(ctx, recipients); err != nil {
+			return fail(SetupError(err.Error()))
+		}
+	}
 	if err := ensureGroupRekeyGeneration(host, update.CallID, generation, hasGeneration); err != nil {
 		return fail(err)
 	}
@@ -145,6 +143,19 @@ func fanoutGroupEpochForGeneration(ctx context.Context, host NativeCallHost, upd
 	fanout := &groupEpochFanout{rawEpoch: rawEpoch, teardown: teardown}
 	if len(recipients) == 0 {
 		return fanout, nil
+	}
+	if !host.HasAccount() && role.RequiresAccount() {
+		for _, recipient := range recipients {
+			pkmsg, err := host.WouldEmitPkmsg(ctx, recipient)
+			if err != nil {
+				clear(rawEpoch)
+				return fail(SetupError(err.Error()))
+			}
+			if pkmsg {
+				clear(rawEpoch)
+				return fail(ErrMissingDeviceIdentity)
+			}
+		}
 	}
 	padded := encodeCallKey(rawEpoch)
 	keys, err := host.EncryptKnownCallKeys(ctx, recipients, nil, padded)

@@ -16,18 +16,6 @@ type GroupCallOptions struct {
 	ExcludeLocalUser bool
 }
 
-type GroupRoutingResolver interface {
-	GroupParticipants(ctx context.Context, group types.JID) ([]types.JID, error)
-}
-
-func (c *Client) nativeHost() (NativeCallHost, error) {
-	native, ok := c.host.(NativeCallHost)
-	if !ok {
-		return nil, MediaError("operation requires native group/video call control")
-	}
-	return native, nil
-}
-
 func (c *Client) GroupCall(ctx context.Context, targets []types.JID, opts GroupCallOptions) (*CallHandle, error) {
 	if opts.GroupJID != nil && (opts.GroupJID.Server != types.GroupServer || opts.GroupJID.User == "") {
 		return nil, SetupError("group-bound call requires a valid group JID")
@@ -41,10 +29,7 @@ func (c *Client) GroupCall(ctx context.Context, targets []types.JID, opts GroupC
 	if video != nil && !video.hasValidTiming() {
 		return nil, MediaError("video RTP timestamp stride must be non-zero")
 	}
-	native, err := c.nativeHost()
-	if err != nil {
-		return nil, err
-	}
+	native := c.host
 	minRemote := signaling.GroupCallMinRemoteParticipants(opts.GroupJID != nil)
 	rosterError := func() error {
 		kind := "group"
@@ -177,7 +162,7 @@ func (c *Client) GroupCall(ctx context.Context, targets []types.JID, opts GroupC
 	if err := c.host.SendNode(ctx, offer); err != nil {
 		return nil, asCallError(err)
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, OfferAckRelayTimeout)
+	waitCtx, cancel := context.WithTimeout(ctx, c.relayAckTimeout)
 	response, err := ack.Wait(waitCtx)
 	timedOut := waitCtx.Err() != nil && ctx.Err() == nil
 	cancel()
@@ -248,7 +233,7 @@ func (c *Client) GroupCall(ctx context.Context, targets []types.JID, opts GroupC
 		if rekeyUpdate == nil {
 			return spec, nil, nil
 		}
-		fanout, err := c.FanoutGroupEpoch(ctx, rekeyUpdate)
+		fanout, err := c.fanoutGroupEpoch(ctx, rekeyUpdate)
 		if err != nil {
 			return engine.MediaSessionSpec{}, nil, err
 		}
@@ -276,21 +261,14 @@ func (c *Client) GroupCall(ctx context.Context, targets []types.JID, opts GroupC
 	return handle, nil
 }
 
-func (c *Client) GroupBoundCall(ctx context.Context, group types.JID, resolver GroupRoutingResolver, opts CallOptions) (*CallHandle, error) {
+func (c *Client) GroupBoundCall(ctx context.Context, group types.JID, opts CallOptions) (*CallHandle, error) {
 	if _, err := opts.endpoints(); err != nil {
 		return nil, err
 	}
 	if group.Server != types.GroupServer || group.User == "" {
 		return nil, SetupError("group-bound call requires a valid group JID")
 	}
-	if resolver == nil {
-		native, ok := c.host.(GroupRoutingResolver)
-		if !ok {
-			return nil, SetupError("group routing info is unavailable")
-		}
-		resolver = native
-	}
-	participants, err := resolver.GroupParticipants(ctx, group)
+	participants, err := c.host.GroupParticipants(ctx, group)
 	if err != nil {
 		return nil, SetupError(err.Error())
 	}
@@ -345,7 +323,7 @@ func (c *Client) JoinCallLinkCall(ctx context.Context, tokenOrURL string, linkMe
 				break
 			}
 			if phase, ok := registry.PhaseIfCurrent(join.CallID, generation); ok && phase == signaling.CallPhaseConnecting {
-				relayed, err := waitForGroupRelayWithTimeout(ctx, registry, join.CallID, generation)
+				relayed, err := waitForGroupRelayWithTimeout(ctx, registry, join.CallID, generation, c.relayAckTimeout)
 				if err != nil {
 					return nil, err
 				}
