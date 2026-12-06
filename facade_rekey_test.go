@@ -312,11 +312,20 @@ func TestPartialGroupRekeySendTerminatesInsteadOfSplittingTheEpoch(t *testing.T)
 	if _, err := client.fanoutGroupEpoch(context.Background(), update); err == nil {
 		t.Fatal("a partial fanout must fail")
 	}
-	if host.sendAttempts() != 2 {
+	if host.sendAttempts() < 2 {
 		t.Fatalf("the second direct rekey send must exercise the partial-fanout path, attempts %d", host.sendAttempts())
 	}
 	if _, ok := host.registry().Snapshot(update.CallID); ok {
 		t.Fatal("a partial fanout must tear down the local generation")
+	}
+	const rekeySendsAndTerminate = 3
+	deadline := time.Now().Add(2 * time.Second)
+	for host.sendAttempts() < rekeySendsAndTerminate && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := host.sendAttempts(); got != rekeySendsAndTerminate {
+		t.Fatalf("two rekey sends and one background terminate, attempts %d", got)
 	}
 }
 
