@@ -266,17 +266,19 @@ func NewVideoControlChannel() (*VideoControlSender, *VideoControlReceiver) {
 	orientation := NewBoundedMailbox[uint8](1)
 	pending := &pendingParticipantOrientations{values: make(map[types.JID]uint8)}
 	peerKeyframe := new(atomic.Uint32)
-	return &VideoControlSender{
-		state:                   state,
-		orientation:             orientation,
-		participantOrientations: pending,
-		peerKeyframe:            peerKeyframe,
-	}, &VideoControlReceiver{
+	sender := &VideoControlSender{
 		state:                   state,
 		orientation:             orientation,
 		participantOrientations: pending,
 		peerKeyframe:            peerKeyframe,
 	}
+	receiver := &VideoControlReceiver{
+		state:                   state,
+		orientation:             orientation,
+		participantOrientations: pending,
+		peerKeyframe:            peerKeyframe,
+	}
+	return sender, receiver
 }
 
 func (s *VideoControlSender) Send(control VideoControl) bool {
