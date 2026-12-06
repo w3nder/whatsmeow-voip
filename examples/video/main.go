@@ -2,31 +2,24 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"flag"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 
 	voip "github.com/w3nder/whatsmeow-voip"
 	"github.com/w3nder/whatsmeow-voip/engine"
+	"github.com/w3nder/whatsmeow-voip/examples/internal/callio"
 	"github.com/w3nder/whatsmeow-voip/examples/internal/session"
-	"github.com/w3nder/whatsmeow-voip/h264"
 	"github.com/w3nder/whatsmeow-voip/media"
 	"github.com/w3nder/whatsmeow-voip/signaling"
 )
 
-const (
-	usage   = "uso: video [-db whatsapp.db] [-in entrada.pcm] [-out recebido.pcm] [-video arquivo.mp4] [-video-out recebido.h264] listen | call <numero>"
-	fps     = 20
-	bitrate = "1980k"
-)
+const usage = "uso: video [-db whatsapp.db] [-in entrada.pcm] [-out recebido.pcm] [-video arquivo.mp4] [-video-out recebido.h264] listen | call <numero>"
 
 type options struct {
 	audioIn  string
@@ -72,15 +65,8 @@ func run(ctx context.Context, args []string, db string, opts options) error {
 
 func listen(ctx context.Context, s *session.Session, opts options) error {
 	var calls sync.WaitGroup
-	s.WA.AddEventHandler(func(evt any) {
-		incoming, ok := evt.(*signaling.IncomingCall)
-		if !ok {
-			return
-		}
-		offer, ok := incoming.Action.(signaling.OfferAction)
-		if !ok {
-			return
-		}
+	s.Calls.OnIncomingOffer(s.WA, func(incoming *signaling.IncomingCall) {
+		offer, _ := incoming.Action.(signaling.OfferAction)
 		calls.Go(func() { answer(ctx, s.Calls, incoming, offer.IsVideo, opts) })
 	})
 	slog.Info("aguardando ligações, Ctrl+C para sair")
@@ -190,31 +176,13 @@ func (c *activeCall) startVideo() (*voip.VideoPipe, error) {
 
 func (c *activeCall) run(handle *voip.CallHandle) {
 	defer c.close()
-	if c.opts.audioIn != "" {
-		go func() {
-			if err := sendPCM(c.ctx, c.opts.audioIn, c.audio); err != nil {
-				slog.Warn("envio de áudio parou", "error", err)
-			}
-		}()
-	}
-	if c.opts.audioOut != "" {
-		go func() {
-			if err := recordPCM(c.ctx, c.opts.audioOut, c.audio); err != nil {
-				slog.Warn("gravação de áudio parou", "error", err)
-			}
-		}()
-	}
+	callio.StartAudio(c.ctx, c.opts.audioIn, c.opts.audioOut, c.audio)
 	if c.videoPipe() != nil {
 		handle.RequestPeerKeyframe(engine.MediaKeyframeImmediate)
 	}
 	go c.watchEvents(handle)
 	slog.Info("chamada em andamento", "id", handle.CallID())
-	select {
-	case <-handle.Ended():
-		slog.Info("o outro lado desligou")
-	case <-c.parent.Done():
-		hangup(handle)
-	}
+	callio.WaitEnd(c.parent, handle)
 }
 
 func (c *activeCall) watchEvents(handle *voip.CallHandle) {
@@ -247,154 +215,4 @@ func (c *activeCall) watchEvents(handle *voip.CallHandle) {
 			slog.Info("o outro lado desligou o vídeo")
 		}
 	}
-}
-
-func hangup(handle *voip.CallHandle) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if term := handle.Terminate(ctx); term.Kind == voip.CallTerminationLocalOnly {
-		slog.Warn("desligado só localmente", "error", term.Err)
-		return
-	}
-	slog.Info("chamada desligada")
-}
-
-func ffmpegArgs(input string) []string {
-	args := []string{"-hide_banner", "-loglevel", "error"}
-	if input == "" {
-		args = append(args, "-re", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=20")
-	} else {
-		args = append(args, "-re", "-stream_loop", "-1", "-i", input)
-	}
-	return append(args,
-		"-vf", "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=20,format=yuv420p",
-		"-r", "20",
-		"-c:v", "libx264",
-		"-profile:v", "baseline",
-		"-level:v", "3.1",
-		"-pix_fmt", "yuv420p",
-		"-preset", "veryfast",
-		"-tune", "zerolatency",
-		"-g", "60",
-		"-keyint_min", "60",
-		"-sc_threshold", "0",
-		"-b:v", bitrate,
-		"-maxrate", bitrate,
-		"-bufsize", "495k",
-		"-x264-params", "repeat-headers=1:sliced-threads=0:threads=1",
-		"-bsf:v", "h264_metadata=aud=insert",
-		"-an",
-		"-f", "h264",
-		"pipe:1",
-	)
-}
-
-func encodeVideo(ctx context.Context, input string, pipe *voip.VideoPipe) error {
-	cmd := exec.CommandContext(ctx, "ffmpeg", ffmpegArgs(input)...)
-	cmd.Stderr = os.Stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() {
-		defer func() { _ = cmd.Wait() }()
-		feedAccessUnits(stdout, pipe.VideoFrames())
-	}()
-	return nil
-}
-
-func feedAccessUnits(r io.Reader, frames *engine.Mailbox[[]byte]) {
-	var splitter h264.AnnexBAuSplitter
-	var aus [][]byte
-	buf := make([]byte, 64*1024)
-	waitIDR := true
-	for {
-		n, err := r.Read(buf)
-		aus = splitter.Push(buf[:n], aus[:0])
-		for _, au := range aus {
-			if waitIDR && !h264.AuHasIDR(au) {
-				continue
-			}
-			waitIDR = false
-			if sendErr := frames.TrySend(au); sendErr != nil {
-				if !errors.Is(sendErr, engine.ErrMailboxFull) {
-					return
-				}
-				waitIDR = true
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func saveVideo(ctx context.Context, path string, pipe *voip.VideoPipe) error {
-	out, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	for {
-		frame, err := pipe.Receive(ctx)
-		if err != nil {
-			if errors.Is(err, engine.ErrMailboxClosed) {
-				return nil
-			}
-			return ignoreCancel(err)
-		}
-		if _, err := out.Write(frame.Data); err != nil {
-			return err
-		}
-	}
-}
-
-func sendPCM(ctx context.Context, path string, audio *voip.PCMAudio) error {
-	in, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	ticker := time.NewTicker(60 * time.Millisecond)
-	defer ticker.Stop()
-	buf := make([]byte, voip.WAFrameSamples*2)
-	frame := make([]int16, voip.WAFrameSamples)
-	for {
-		if _, err := io.ReadFull(in, buf); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil
-			}
-			return err
-		}
-		for i := range frame {
-			frame[i] = int16(binary.LittleEndian.Uint16(buf[2*i:]))
-		}
-		if err := audio.WriteFrame(ctx, frame); err != nil {
-			return ignoreCancel(err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
-}
-
-func recordPCM(ctx context.Context, path string, audio *voip.PCMAudio) error {
-	out, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	return ignoreCancel(voip.DrainPCM16(ctx, audio, out))
-}
-
-func ignoreCancel(err error) error {
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	return err
 }

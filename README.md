@@ -1,33 +1,44 @@
 # whatsmeow-voip
 
-Chamadas de voz e vídeo do WhatsApp em Go puro, integradas ao [whatsmeow](https://github.com/tulir/whatsmeow).
+Chamadas de voz e vídeo do WhatsApp em Go, rodando sobre o [whatsmeow](https://github.com/tulir/whatsmeow).
 
-```
-go get github.com/w3nder/whatsmeow-voip
-```
+É um porte completo da pilha de VoIP do [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust): sinalização, SRTP, relay, codec MLow, Opus, H.264, chamadas em grupo e links de chamada. O comportamento é conferido byte a byte contra o Rust por testes de vetores conhecidos.
+
+## Recursos
+
+- Fazer, receber, recusar e desligar chamadas 1:1
+- Áudio com MLow (o codec do app) ou Opus
+- Vídeo H.264, incluindo ligar e desligar a câmera no meio da chamada
+- Mudo, reações, mão levantada e compartilhamento de tela
+- Chamadas em grupo, chamadas vinculadas a um grupo e links de chamada com sala de espera
+- Eventos do whatsmeow (`events.CallOffer`, `events.CallTerminate` etc.) continuam chegando normalmente
 
 ## Requisitos
 
-O áudio Opus usa a libopus por cgo (`#cgo pkg-config: opus`), então o build precisa de `CGO_ENABLED=1`, da libopus e do `pkg-config`:
+- Go 1.26 ou mais novo
+- cgo com a libopus e o `pkg-config`
 
-- macOS: `brew install opus pkg-config`
-- Debian/Ubuntu: `apt-get install libopus-dev pkg-config` (em runtime basta a `libopus0`)
-- Alpine: `apk add opus-dev pkgconf`. Para um binário totalmente estático, compile a libopus com `--enable-static`; veja [docs/gateway.md](docs/gateway.md#8-dockerfile).
+| Sistema | Instalação |
+| --- | --- |
+| macOS | `brew install opus pkg-config` |
+| Debian/Ubuntu | `apt-get install libopus-dev pkg-config` |
+| Alpine | `apk add opus-dev pkgconf` |
 
-Ela é usada nas chamadas Opus padrão e no escape CELT das chamadas MLOW. O codec MLOW é Go puro.
+O codec MLow é Go puro. A libopus é usada nas chamadas Opus e no modo de escape do MLow.
 
-## Criando o cliente
+## Instalação
 
-O cliente VoIP precisa ser criado **antes** de `wa.Connect()`, pois ele registra o handler de stanzas `<call>`.
+```sh
+go get github.com/w3nder/whatsmeow-voip
+```
+
+Enquanto o repositório for privado, configure antes `go env -w GOPRIVATE=github.com/w3nder/*`.
+
+## Uso rápido
 
 ```go
-import (
-	"go.mau.fi/whatsmeow"
-	voip "github.com/w3nder/whatsmeow-voip"
-	"github.com/w3nder/whatsmeow-voip/signaling"
-)
-
 wa := whatsmeow.NewClient(device, logger)
+
 calls, err := voip.New(wa, voip.Options{})
 if err != nil {
 	return err
@@ -35,49 +46,11 @@ if err != nil {
 if err := wa.Connect(); err != nil {
 	return err
 }
-```
 
-Eventos de sinalização (`*signaling.IncomingCall`) chegam pelos handlers normais do whatsmeow (`wa.AddEventHandler`).
-
-## Mídia
-
-Áudio é PCM mono 16 kHz em quadros de 960 amostras (60 ms). `PCMAudio` serve como fonte e destino:
-
-```go
 audio := voip.NewPCMAudio(8, 8)
+opts := voip.CallOptions{AudioSource: audio, AudioSink: audio}
 
-go voip.StreamPCM16(ctx, microfone, audio)
-go voip.DrainPCM16(ctx, audio, altoFalante)
-```
-
-Também é possível trabalhar quadro a quadro com `WriteFrame`/`ReadFrame` (int16) ou `WriteFloat32`/`ReadFloat32`.
-
-Vídeo é H.264 Annex B, um access unit por chamada:
-
-```go
-video := voip.NewVideoPipe(3000, false)
-
-video.SendAccessUnit(ctx, accessUnit)
-frame, err := video.Receive(ctx)
-```
-
-As opções de mídia vão em `voip.CallOptions`:
-
-```go
-opts := voip.CallOptions{
-	AudioSource: audio,
-	AudioSink:   audio,
-	VideoSource: video,
-	VideoSink:   video,
-}
-```
-
-Deixe `VideoSource`/`VideoSink` vazios para chamadas só de áudio.
-
-## Fazendo uma chamada
-
-```go
-peer, err := voip.ParseTarget("+5511999999999")
+peer, _ := voip.ParseTarget("5511999999999")
 handle, err := calls.CallDirect(ctx, peer, opts)
 if err != nil {
 	return err
@@ -85,132 +58,55 @@ if err != nil {
 <-handle.Ended()
 ```
 
-## Atendendo uma chamada
+Para atender:
 
 ```go
 calls.OnIncomingOffer(wa, func(call *signaling.IncomingCall) {
-	handle, err := calls.Accept(ctx, call, voip.AcceptOptions{CallOptions: opts})
-	if err != nil {
-		calls.Reject(ctx, call)
-		return
-	}
-	_ = handle
+	go func() {
+		handle, err := calls.Accept(ctx, call, voip.AcceptOptions{CallOptions: opts})
+		if err != nil {
+			calls.Reject(ctx, call)
+			return
+		}
+		<-handle.Ended()
+	}()
 })
 ```
 
-Para recusar, use `calls.Reject(ctx, call)`. Para desligar, `handle.Terminate(ctx)`.
+`voip.New` precisa ser chamado antes de `wa.Connect()`. O áudio é PCM 16 bits, 16 kHz, mono, em quadros de 960 amostras (60 ms).
 
-## Eventos da chamada
-
-```go
-events := handle.TakeEvents()
-for {
-	evt, err := events.Recv(ctx)
-	if err != nil {
-		break
-	}
-	switch e := evt.(type) {
-	case engine.MediaConnectedEvent:
-	case engine.PeerVideoStateChangedEvent:
-		if e.UpgradeToken != nil {
-			handle.AcceptVideo(ctx, *e.UpgradeToken, video, video)
-		}
-	case engine.VideoKeyframeNeededEvent:
-	case engine.GroupUpdatedEvent:
-	case engine.ReactionEvent:
-	case engine.ClosedEvent:
-	}
-}
-```
-
-Durante a chamada:
-
-- `handle.StartVideo`, `handle.StopVideo`, `handle.ResumeVideo`, `handle.SetVideoOrientation`
-- `handle.SetMuted`
-- `handle.SendReaction`, `handle.SetHandRaised`
-- `handle.StartScreenShare`, `handle.StopScreenShare`
-- `handle.Phase`, `handle.IsVideo`, `handle.IsGroup`, `handle.MediaStats`
-
-## Chamadas em grupo
-
-Com uma lista de participantes:
-
-```go
-handle, err := calls.GroupCall(ctx, []types.JID{a, b}, voip.GroupCallOptions{CallOptions: opts})
-```
-
-Vinculada a um grupo do WhatsApp:
-
-```go
-group, _ := types.ParseJID("120363000000000000@g.us")
-handle, err := calls.GroupBoundCall(ctx, group, opts)
-```
-
-Controles de grupo: `handle.InviteParticipant`, `handle.RingParticipant`, `handle.SetApprovalRequired`, `handle.AdmitWaitingUser`, `handle.DenyWaitingUser` e `handle.GroupState()`.
-
-## Links de chamada
-
-```go
-link, err := calls.CreateCallLink(ctx, signaling.CallLinkVideo)
-fmt.Println(link.URL())
-
-preview, err := calls.PreviewCallLink(ctx, link.URL(), signaling.CallLinkVideo)
-
-handle, err := calls.JoinCallLinkCall(ctx, link.URL(), signaling.CallLinkVideo, opts)
-```
-
-Se o link exigir aprovação, a chamada fica na fase `CallPhaseWaitingRoom` até um administrador admitir a entrada.
+O guia completo está em [docs/guide.md](docs/guide.md).
 
 ## Exemplos
 
-A pasta `examples/` tem dois programas curtos, um de áudio e um de vídeo, feitos para servir de modelo de uso da lib. Eles ficam num módulo Go separado, como o CLI. Veja `examples/README.md`.
-
-## CLI de exemplo
-
-`cmd/voipcli` é um módulo Go separado (`github.com/w3nder/whatsmeow-voip/cmd/voipcli`), para que as dependências dele (SQLite e QR no terminal) não entrem no `go.mod` da biblioteca. Ele é um porte do `examples/voip-cli` do whatsapp-rust. Em vez de microfone, alto-falante e janela de vídeo, usa arquivos PCM/H.264 crus, stdin ou stdout.
-
-```
-cd cmd/voipcli
-go build -o voipcli .
-
-./voipcli listen                  # recusa toda chamada recebida
-./voipcli listen accept           # atende automaticamente
-./voipcli listen accept --video   # atende com vídeo (--video já implica accept)
-./voipcli call 5511999999999      # liga para um número ou JID
-./voipcli call 5511999999999 --video
-./voipcli loopback                # PCM -> MLOW -> SRTP -> MLOW -> PCM, sem rede
-```
-
-Na primeira execução o QR de pareamento aparece no terminal (stderr). Escaneie-o em WhatsApp > Dispositivos conectados. A sessão fica em `whatsapp.db`, no diretório atual (SQLite puro Go, `modernc.org/sqlite`), e é reaproveitada nas execuções seguintes.
-
-Mídia por variáveis de ambiente:
-
-| Variável | Conteúdo |
+| Exemplo | O que mostra |
 | --- | --- |
-| `WA_PCM_INPUT` | PCM s16le mono 16 kHz enviado na chamada; `-` lê do stdin; vazio não envia áudio |
-| `WA_PCM_OUTPUT` | PCM recebido; `-` escreve no stdout; `{call}` no caminho vira o id da chamada |
-| `WA_VIDEO_INPUT` | arquivo H.264 Annex B enviado em loop a 30 fps (exige `--video`) |
-| `WA_VIDEO_OUTPUT` | H.264 Annex B recebido; aceita `{call}` |
-| `WA_AUDIO_CODEC` | `mlow` (padrão) ou `opus` |
-| `WA_AUDIO_PROFILE` | com `opus`: `native` (padrão, também `standard`/`pt120`) |
+| [examples/audio](examples/audio) | Atender e fazer chamadas de voz, enviando e gravando áudio |
+| [examples/video](examples/video) | Chamadas de vídeo com ffmpeg, aceitando a câmera ligada no meio da chamada |
+| [cmd/voipcli](cmd/voipcli) | Porte do CLI do whatsapp-rust, com todos os modos de áudio e vídeo |
 
-Por exemplo, para tocar um arquivo e gravar a resposta:
+Veja [examples/README.md](examples/README.md) para rodar.
 
-```
-ffmpeg -i fala.wav -f s16le -ac 1 -ar 16000 fala.pcm
-WA_PCM_INPUT=fala.pcm WA_PCM_OUTPUT=resposta-{call}.pcm ./voipcli call 5511999999999
-ffplay -f s16le -ac 1 -ar 16000 resposta-<id-da-chamada>.pcm
-```
+## Documentação
 
-Durante uma chamada, com o stdin em um terminal (e sem `WA_PCM_INPUT=-`), há comandos de uma tecla seguidos de Enter: `v` liga ou desliga o vídeo (ou aceita o pedido de vídeo do outro lado) e `q` desliga.
-
-## Usando no whatsmeow-gateway
-
-O passo a passo para trocar o meowcaller por esta biblioteca no `whatsmeow-gateway` está em [docs/gateway.md](docs/gateway.md). Ele inclui o `caller.go` completo, as mudanças no `client.go` e no `recorder.go`, e os Dockerfiles com libopus.
+- [Guia de uso](docs/guide.md): cliente, mídia, chamadas, eventos e controles
+- [Chamadas em grupo e links](docs/group-calls.md)
+- [Arquitetura](docs/architecture.md): pacotes e integração com o whatsmeow
+- [CLI](docs/cli.md): `voipcli` e suas variáveis de ambiente
+- [Migração do meowcaller](docs/gateway.md): passo a passo para o whatsmeow-gateway
 
 ## Testes
 
+```sh
+go test -race ./...
+(cd examples && go vet ./...)
+(cd cmd/voipcli && go test -race ./...)
 ```
-go test ./...
-(cd cmd/voipcli && go test ./...)
-```
+
+## Créditos
+
+Porte do VoIP do [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), de João Lucas de Oliveira Lopes, sob licença MIT.
+
+## Licença
+
+[MIT](LICENSE)

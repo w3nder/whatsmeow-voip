@@ -1,13 +1,33 @@
 # Exemplos
 
-Dois programas pequenos mostrando como usar a lib numa ligação de verdade. O login é por QR code e fica salvo em `whatsapp.db`.
+Programas curtos que mostram a biblioteca numa ligação real. Eles ficam num módulo Go separado, para que o SQLite e o QR no terminal não entrem no `go.mod` da biblioteca.
+
+| Pasta | O que mostra |
+| --- | --- |
+| [audio](audio) | Atender e fazer chamadas de voz, enviando um arquivo de áudio e gravando o que chega |
+| [video](video) | Chamadas de vídeo com ffmpeg, aceitando a câmera ligada no meio de uma chamada de voz |
+| [internal/session](internal/session) | Login por QR, sessão em SQLite e criação do `voip.Client` |
+| [internal/callio](internal/callio) | Envio e gravação de áudio PCM em tempo real e encerramento da chamada |
+
+## Requisitos
+
+- libopus e `pkg-config` (veja o [README principal](../README.md#requisitos))
+- `ffmpeg`, para o exemplo de vídeo e para converter áudio
+
+## Compilar
 
 ```sh
 cd examples
 go build -o bin/ ./...
 ```
 
-Precisa da libopus (`brew install opus` ou `apk add opus-dev`). O exemplo de vídeo também precisa do `ffmpeg`.
+Os programas ficam em `examples/bin/`.
+
+## Login
+
+Na primeira execução aparece um QR no terminal. Escaneie em WhatsApp > Aparelhos conectados. A sessão fica em `whatsapp.db` (mude com `-db`) e é reaproveitada depois.
+
+Não rode dois programas com o mesmo `whatsapp.db` ao mesmo tempo.
 
 ## Áudio
 
@@ -20,16 +40,16 @@ ffmpeg -i musica.mp3 -f s16le -ar 16000 -ac 1 entrada.pcm
 Receber ligações (atende sozinho):
 
 ```sh
-bin/audio -in entrada.pcm -out recebido.pcm listen
+bin/audio -in entrada.pcm listen
 ```
 
 Ligar para alguém:
 
 ```sh
-bin/audio -in entrada.pcm -out recebido.pcm call 5511999999999
+bin/audio -in entrada.pcm call 5511999999999
 ```
 
-Ouvir o que foi gravado:
+O que o outro lado falou fica em `recebido.pcm` (mude com `-out`):
 
 ```sh
 ffplay -f s16le -ar 16000 -ch_layout mono recebido.pcm
@@ -39,7 +59,7 @@ ffplay -f s16le -ar 16000 -ch_layout mono recebido.pcm
 
 ## Vídeo
 
-Envia um vídeo (ou uma imagem de teste, se `-video` ficar vazio) e grava o vídeo recebido em H.264.
+Envia um vídeo em loop, ou uma imagem de teste se `-video` ficar vazio, e grava o vídeo recebido em `recebido.h264` (mude com `-video-out`).
 
 ```sh
 bin/video -in entrada.pcm -video clipe.mp4 listen
@@ -48,14 +68,6 @@ bin/video -in entrada.pcm -video clipe.mp4 call 5511999999999
 
 No `listen`, chamadas de vídeo são atendidas com vídeo. Se a chamada começar só com áudio e o outro lado ligar a câmera, o vídeo é aceito na hora.
 
-Assistir o vídeo recebido:
-
 ```sh
 ffplay recebido.h264
 ```
-
-## O que olhar no código
-
-- `internal/session`: abre o banco, cria o `voip.Client` com `voip.New` antes do `Connect` e mostra o QR.
-- `audio/main.go`: `Accept` e `CallDirect` com `voip.PCMAudio`, enviando e gravando quadros de 960 amostras (60 ms).
-- `video/main.go`: `voip.VideoPipe` como fonte e destino de vídeo, `ffmpeg` gerando H.264 baseline, `AcceptVideo` quando o outro lado liga a câmera.
